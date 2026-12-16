@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+title: "INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking"
+message: "If you use INTAGLIO in your research, please cite this software."
+type: software
+authors:
+  - family-names: Tarashansky
+    given-names: Alexander
+    affiliation: OpenEvidence
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-15"
