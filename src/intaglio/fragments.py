@@ -68,8 +68,18 @@ def infer_fragment_physics(len_hist: np.ndarray) -> FragmentPhysics:
     valley_hi = max(valley_lo + 5, nuc_peak - 5)
     valley = int(valley_lo + np.argmin(hs[valley_lo:valley_hi + 1]))
 
-    # Empirical test for real nucleosome periodicity: mono-nucleosome bump rises cleanly above valley
-    has_nuc = bool(hs[nuc_peak] > 1.05 * hs[valley] and hs[nuc_peak] > 0.05 * hs[nfr_mode])
+    # Two-sided valley check + Poisson prominence z-test on the smoothed histogram (n_eff = 1/sum(ker^2)):
+    # A genuine mono-nucleosome peak (~180-200 bp) rises cleanly above BOTH the NFR-mono trough
+    # (valley) and the post-mononucleosome trough (~250-330 bp), whereas uniform/flat nulls do not.
+    r_lo = min(nuc_peak + 15, hs.size - 1)
+    r_hi = min(330, hs.size - 1)
+    valley_r = int(r_lo + np.argmin(hs[r_lo : r_hi + 1])) if r_hi > r_lo else valley
+    v_ref = max(float(hs[valley]), float(hs[valley_r]))
+    n_eff_ker = 1.0 / float(np.sum(ker * ker))
+    pk_val = float(hs[nuc_peak])
+    # Exact Poisson z-statistic for peak excess over the higher flanking valley (scaled by kernel n_eff)
+    z_nuc = (pk_val - v_ref) / np.sqrt(max((pk_val + v_ref) / n_eff_ker, 1e-12))
+    has_nuc = bool(pk_val > 1.15 * v_ref and z_nuc >= 5.0 and pk_val > 0.05 * float(hs[nfr_mode]))
     if has_nuc:
         nfr_upper = int(np.clip(valley, 80, 155))
         nuc_repeat = int(np.clip(nuc_peak, 150, 220))
@@ -107,6 +117,150 @@ def _compute_leaf_gc_from_seq(seq_bytes: bytes, bin_ids: np.ndarray, leaf_bp: in
     return ((pref[ends] - pref[starts]) / lens).astype(np.float32)
 
 
+def _ingest_fragments_python_fallback(
+    frag_path: str | Path,
+    barcodes: Sequence[str],
+    chrom_sizes: Dict[str, int],
+    fasta_path: Optional[str | Path],
+    shard_dir: Optional[str | Path],
+    leaf_bp: Optional[int],
+    min_leaf_count: int,
+) -> ChromatinDataset:
+    """Pure-Python gzip fallback for ingest_fragments when no C++20 compiler/shared library is available."""
+    import gzip
+    import warnings
+
+    warnings.warn(
+        "INTAGLIO native C++20 core unavailable; running pure-Python fragment ingestion fallback.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+    bc_arr = np.asarray(barcodes, dtype=str)
+    n_cells = int(bc_arr.size)
+    bc_map = {str(b): i for i, b in enumerate(bc_arr)}
+    chrom_list = list(chrom_sizes.keys())
+    chr_map = {c: i for i, c in enumerate(chrom_list)}
+    chr_lens = [int(chrom_sizes[c]) for c in chrom_list]
+
+    len_hist = np.zeros(1024, dtype=np.int64)
+    cell_nfrag = np.zeros(n_cells, dtype=np.int64)
+    cell_collisions = np.zeros(n_cells, dtype=np.int64)
+    per_chr_frags: List[List[Tuple[int, int, int]]] = [[] for _ in chrom_list]
+
+    open_fn = gzip.open if str(frag_path).endswith(".gz") else open
+    with open_fn(str(frag_path), "rt", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if not line or line[0] == "#":
+                continue
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) < 4:
+                continue
+            cid = chr_map.get(parts[0])
+            if cid is None:
+                continue
+            cell = bc_map.get(parts[3])
+            if cell is None:
+                continue
+            s = int(parts[1])
+            e = int(parts[2])
+            if e <= s or s < 0 or e > chr_lens[cid]:
+                continue
+            cnt = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else 1
+            if cnt < 1:
+                cnt = 1
+            flen = e - s
+            if flen < 1024:
+                len_hist[flen] += 1
+            cell_nfrag[cell] += 1
+            per_chr_frags[cid].append((s, e, cell))
+
+    # Match C++20 collision definition: fragment starting before a cell's 2nd-most-recent active end on a chrom
+    for flist in per_chr_frags:
+        if not flist:
+            continue
+        last_e1 = np.full(n_cells, -1, dtype=np.int64)
+        last_e2 = np.full(n_cells, -1, dtype=np.int64)
+        for s, e, cell in flist:
+            if s < last_e2[cell]:
+                cell_collisions[cell] += 1
+            if e >= last_e1[cell]:
+                last_e2[cell] = last_e1[cell]
+                last_e1[cell] = e
+            elif e > last_e2[cell]:
+                last_e2[cell] = e
+
+    physics = infer_fragment_physics(len_hist)
+    if leaf_bp is not None:
+        physics.leaf_bp = int(leaf_bp)
+    lb = int(physics.leaf_bp)
+
+    if shard_dir is not None:
+        os.makedirs(shard_dir, exist_ok=True)
+        for cid, flist in enumerate(per_chr_frags):
+            arr = np.asarray(flist, dtype=np.int32).reshape(-1, 3) if flist else np.zeros((0, 3), dtype=np.int32)
+            arr.tofile(os.path.join(str(shard_dir), f"chr_{cid}.bin"))
+
+    fa = None
+    if fasta_path is not None:
+        import pyfaidx
+        fa = pyfaidx.Fasta(str(fasta_path))
+
+    csr_blocks, leaf_cids, leaf_starts, leaf_widths, leaf_gcs = [], [], [], [], []
+    for cid, cname in enumerate(chrom_list):
+        flist = per_chr_frags[cid]
+        if not flist:
+            continue
+        frags = np.asarray(flist, dtype=np.int32).reshape(-1, 3)
+        mids = frags[:, 0] + ((frags[:, 1] - frags[:, 0]) >> 1)
+        bins = (mids // lb).astype(np.int32)
+        cells = frags[:, 2].astype(np.int32)
+        n_bins_c = (chr_lens[cid] + lb - 1) // lb
+        X_c = sp.coo_matrix((np.ones(frags.shape[0], dtype=np.float32), (cells, bins)), shape=(n_cells, n_bins_c)).tocsc()
+        col_tot = np.asarray(X_c.sum(axis=0)).ravel()
+        keep = np.flatnonzero(col_tot >= min_leaf_count)
+        if keep.size == 0:
+            continue
+        csr_blocks.append(X_c[:, keep].tocsr())
+        leaf_cids.append(np.full(keep.size, cid, dtype=np.int32))
+        leaf_starts.append((keep * lb).astype(np.int32))
+        leaf_widths.append(np.full(keep.size, lb, dtype=np.int32))
+        if fa is not None and cname in fa:
+            seq_b = str(fa[cname][: chr_lens[cid]]).encode("ascii")
+            leaf_gcs.append(_compute_leaf_gc_from_seq(seq_b, keep, lb))
+        else:
+            leaf_gcs.append(np.full(keep.size, 0.5, dtype=np.float32))
+
+    if csr_blocks:
+        X_leaf = sp.hstack(csr_blocks, format="csr").astype(np.float32)
+        l_cid = np.concatenate(leaf_cids)
+        l_st = np.concatenate(leaf_starts)
+        l_wd = np.concatenate(leaf_widths)
+        l_gc = np.concatenate(leaf_gcs)
+    else:
+        X_leaf = sp.csr_matrix((n_cells, 0), dtype=np.float32)
+        l_cid = np.zeros(0, dtype=np.int32)
+        l_st = np.zeros(0, dtype=np.int32)
+        l_wd = np.zeros(0, dtype=np.int32)
+        l_gc = np.zeros(0, dtype=np.float32)
+
+    return ChromatinDataset(
+        X_leaf=X_leaf,
+        barcodes=bc_arr,
+        chroms=chrom_list,
+        chrom_lengths={c: int(chrom_sizes[c]) for c in chrom_list},
+        leaf_chrom_idx=l_cid,
+        leaf_start_bp=l_st,
+        leaf_width_bp=l_wd,
+        leaf_gc=l_gc,
+        cell_nfrag=cell_nfrag.astype(np.float64),
+        cell_collisions=cell_collisions,
+        cell_gc_moments=None,
+        physics=physics,
+        shard_dir=str(shard_dir) if shard_dir is not None else None,
+        fasta_path=str(fasta_path) if fasta_path is not None else None,
+    )
+
+
 def ingest_fragments(
     frag_path: str | Path,
     barcodes: Sequence[str],
@@ -116,10 +270,18 @@ def ingest_fragments(
     leaf_bp: Optional[int] = None,
     min_leaf_count: int = 2,
 ) -> ChromatinDataset:
-    """Stream raw fragments.tsv.gz directly into INTAGLIO's peak-free ChromatinDataset via C++20/OpenMP."""
+    """Stream raw fragments.tsv.gz directly into INTAGLIO's peak-free ChromatinDataset (C++20/OpenMP with Python fallback)."""
     lib = get_native_lib()
     if lib is None:
-        raise RuntimeError("Native C++20 core (libintaglio_core.so) is required for fragment streaming.")
+        return _ingest_fragments_python_fallback(
+            frag_path=frag_path,
+            barcodes=barcodes,
+            chrom_sizes=chrom_sizes,
+            fasta_path=fasta_path,
+            shard_dir=shard_dir,
+            leaf_bp=leaf_bp,
+            min_leaf_count=min_leaf_count,
+        )
 
     bc_arr = np.asarray(barcodes, dtype=str)
     n_cells = len(bc_arr)

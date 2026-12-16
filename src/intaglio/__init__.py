@@ -8,7 +8,7 @@ from .io import MotifPWM, load_chrom_sizes, load_tss_table, parse_meme_motifs
 from .linking import link_enhancers_to_genes, to_nomos_prior
 from .tn5_bias import Tn5BiasModel, fit_cell_gc_tilts, fit_tn5_bias_model
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "Intaglio",

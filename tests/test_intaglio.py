@@ -433,7 +433,7 @@ def test_naked_dna_tn5_bias_only_footprinting_null_and_dome_recovery():
     # 2. Bound TFs atop convex enhancer domes vs unbound TFs atop identical convex enhancer domes!
     df_bio = _run_sim(include_biology=True)
     # Match planted sites in open domes (bound vs unbound inside identical open domes!)
-    y_true, y_score = [], []
+    y_true, y_score, y_pb, y_occ = [], [], [], []
     for cn in ["chr1", "chr2"]:
         sub = df_bio[df_bio["chrom"] == cn]
         for ctr, is_bound, is_open in planted_sites[cn]:
@@ -443,8 +443,16 @@ def test_naked_dna_tn5_bias_only_footprinting_null_and_dome_recovery():
             if np.any(m):
                 y_true.append(1 if is_bound else 0)
                 y_score.append(float(sub.loc[m, "z_fp"].max()))
+                y_pb.append(float(sub.loc[m, "p_bind"].max()))
+                y_occ.append(float(sub.loc[m, "occupancy_score"].max()))
     auroc = float(roc_auc_score(y_true, y_score))
     assert auroc >= 0.90, f"Dome-immune steric footprint AUROC (bound vs unbound in identical domes) too low: {auroc:.3f}"
+    auroc_occ = float(roc_auc_score(y_true, y_occ))
+    assert auroc_occ >= 0.85, f"Standalone occupancy_score open-dome AUROC too low: {auroc_occ:.3f}"
+    auroc_pb = float(roc_auc_score(y_true, y_pb))
+    assert auroc_pb >= 0.72, f"Standalone p_bind open-dome AUROC too low: {auroc_pb:.3f}"
+    unb_pb = np.array([p for y, p in zip(y_true, y_pb) if y == 0])
+    assert float((unb_pb >= 0.5).mean()) <= 0.05, f"Standalone p_bind fired on unbound open domes: {(unb_pb >= 0.5).mean():.3f}"
 
 
 def test_embedding_null_across_max_ranks_and_rare_population_preservation():
@@ -589,7 +597,7 @@ def test_single_motif_deviation_calibration_and_continuous_p_bind():
     zf = rng.standard_normal(n_bg + 1); zv = rng.standard_normal(n_bg + 1); za = rng.standard_normal(n_bg + 1); pw = rng.uniform(0.6, 1.0, n_bg + 1)
     ctrl = np.ones(n_bg + 1, dtype=bool); ctrl[0] = False
     zf[0], zv[0], za[0], pw[0] = 6.0, 5.0, 8.0, 0.95
-    pb = _fit_empirical_null_binding_posterior(zf, zv, za, pw, ctrl)
+    pb, _ = _fit_empirical_null_binding_posterior(zf, zv, za, pw, ctrl)
     assert pb[0] > 0.30 and pb[1:].mean() < 0.05
 
 
@@ -675,7 +683,7 @@ def test_sparse_low_count_linking_null_and_deconvolved_p_bind_separation():
     pw = rng.uniform(0.6, 1.0, n_bg)
     ctrl = np.ones(n_bg, dtype=bool)
     # Pure null: fraction >= 0.10 must be tiny!
-    pb_null = _fit_empirical_null_binding_posterior(zf, zv, za, pw, ctrl)
+    pb_null, _ = _fit_empirical_null_binding_posterior(zf, zv, za, pw, ctrl)
     assert float((pb_null >= 0.10).mean()) <= 0.05, f"Naked-DNA null p_bind inflation: {(pb_null>=0.10).mean():.3f}"
 
     # Open unbound dome (z_acc=+12, z_fp=-0.8, z_vspan=-0.2) vs Open bound footprint (z_acc=+12, z_fp=+5.5, z_vspan=+4.0)
@@ -684,6 +692,304 @@ def test_sparse_low_count_linking_null_and_deconvolved_p_bind_separation():
     za2 = np.concatenate([[12.0, 12.0], za])
     pw2 = np.concatenate([[0.95, 0.95], pw])
     ctrl2 = np.concatenate([[False, False], ctrl])
-    pb2 = _fit_empirical_null_binding_posterior(zf2, zv2, za2, pw2, ctrl2)
+    pb2, _ = _fit_empirical_null_binding_posterior(zf2, zv2, za2, pw2, ctrl2)
     assert pb2[0] >= 0.70, f"Lone strong bound site p_bind clipped too low: {pb2[0]:.3f}"
     assert pb2[1] <= 0.05, f"Unbound open-dome site falsely scored high p_bind: {pb2[1]:.3f}"
+
+
+def test_large_n_10k_pure_noise_null_edge_calibration():
+    """Verify exact 2D Johnstone (2001) hollow Tracy-Widom edge gives K*==0 across N=10,000 pure-noise matrices."""
+    N, P = 10_000, 3000
+    chroms = np.repeat(["chr1", "chr2"], P // 2)
+    starts = np.tile(np.arange(P // 2, dtype=np.int32) * 512, 2)
+    widths = np.full(P, 512, dtype=np.int32)
+    gc = np.full(P, 0.5, dtype=np.float32)
+    n_spurious = 0
+    for sd in range(6):
+        rng = np.random.default_rng(7100 + sd)
+        base = np.exp(0.5 * rng.standard_normal(P))
+        base /= base.sum()
+        n_tot = rng.poisson(rng.uniform(150, 1500, N))
+        tot_f = int(n_tot.sum())
+        rows = np.repeat(np.arange(N, dtype=np.int32), n_tot)
+        cols = rng.choice(P, size=tot_f, replace=True, p=base).astype(np.int32)
+        X = sp.csr_matrix((np.ones(tot_f, dtype=np.float32), (rows, cols)), shape=(N, P))
+        X.sum_duplicates()
+        ds = intaglio.from_tile_matrix(X, chroms, starts, widths, feature_gc=gc, min_leaf_count=1)
+        emb = intaglio.fit_embedding(ds, max_rank=48, compute_knn=False, device="auto", seed=sd)
+        if emb.rank > 0:
+            n_spurious += 1
+    assert n_spurious == 0, f"N=10,000 pure noise produced spurious K*>0 in {n_spurious}/6 runs!"
+
+
+def test_motif_deviations_2d_gc_and_frip_confounder_null():
+    """Verify 2D (GC x log-acc) motif deviations remain N(0, 1) under coupled GC + promoter/enhancer FRiP skew."""
+    rng = np.random.default_rng(8200)
+    n_cells, n_bins = 600, 3000
+    chroms = np.repeat(["chr1", "chr2"], n_bins // 2)
+    starts = np.tile(np.arange(n_bins // 2, dtype=np.int32) * 256, 2)
+    widths = np.full(n_bins, 256, dtype=np.int32)
+    gc = np.full(n_bins, 0.45, dtype=np.float32)
+    gc[:500] = np.clip(0.70 + 0.05 * rng.standard_normal(500), 0.55, 0.85)
+    gc[500:1500] = np.clip(0.35 + 0.05 * rng.standard_normal(1000), 0.20, 0.50)
+    base_prom = np.ones(n_bins); base_prom[:500] = 10.0; base_prom[500:1500] = 2.0
+    base_enh = np.ones(n_bins); base_enh[:500] = 3.0; base_enh[500:1500] = 6.0
+    base_prom /= base_prom.sum(); base_enh /= base_enh.sum()
+
+    rows = [rng.poisson(1500 * (base_prom if i < n_cells // 2 else base_enh)) for i in range(n_cells)]
+    X = sp.csr_matrix(np.vstack(rows).astype(np.float32))
+    ds = intaglio.from_tile_matrix(X, chroms, starts, widths, feature_gc=gc, min_leaf_count=1)
+
+    n_m = 40
+    p_hit = np.where(np.arange(n_m)[None, :] < 20, 0.15 * (1.0 - gc[:, None]) ** 2, 0.15 * gc[:, None] ** 2)
+    A = sp.csc_matrix((rng.random((n_bins, n_m)) < p_hit).astype(np.float32))
+    z_df = intaglio.compute_motif_deviations(ds, A, [f"M{k}" for k in range(n_m)], seed=0)
+    z_vals = z_df.values
+    diffs = z_vals[: n_cells // 2].mean(axis=0) - z_vals[n_cells // 2 :].mean(axis=0)
+    assert abs(float(diffs[:20].mean())) < 0.15, f"AT-rich motif bias under 2D GCxFRiP skew: {diffs[:20].mean():.3f}"
+    assert abs(float(diffs[20:].mean())) < 0.15, f"GC-rich motif bias under 2D GCxFRiP skew: {diffs[20:].mean():.3f}"
+    assert 0.80 <= float(z_vals.std()) <= 1.25, f"Motif z std miscalibrated: {z_vals.std():.3f}"
+
+
+def test_p_bind_nan_and_extreme_outlier_robustness():
+    """Verify _fit_empirical_null_binding_posterior handles NaN/inf safely and resists extreme outliers."""
+    from intaglio.footprinting import _fit_empirical_null_binding_posterior
+    rng = np.random.default_rng(9101)
+    bg = rng.standard_normal(200)
+    zf = np.concatenate([[np.nan, np.inf, 500.0, 20.0, 10.0, 6.0, 4.0], bg])
+    zv = np.zeros_like(zf)
+    za = np.zeros_like(zf)
+    pw = np.ones_like(zf)
+    ctrl = np.ones(zf.size, dtype=bool)
+    pb, _ = _fit_empirical_null_binding_posterior(zf, zv, za, pw, ctrl)
+    assert np.all(np.isfinite(pb))
+    assert pb[0] == 0.0 and pb[1] == 0.0
+    assert pb[2] >= 0.99 and pb[3] >= 0.95 and pb[4] >= 0.95 and pb[5] >= 0.90 and pb[6] >= 0.70
+    assert float(pb[7:].mean()) <= 0.05
+    # Verify exact chi2_4 log-survival identity never underflows at extreme z_fp=45.0 with active z_vspan
+    zf_ext = np.concatenate([[45.0, 100.0], bg])
+    zv_ext = np.concatenate([[0.0, 5.0], rng.standard_normal(200)])
+    pb_ext, occ_ext = _fit_empirical_null_binding_posterior(zf_ext, zv_ext, np.zeros_like(zf_ext), np.ones_like(zf_ext), np.ones(zf_ext.size, dtype=bool))
+    assert np.all(np.isfinite(pb_ext)) and np.all(np.isfinite(occ_ext))
+    assert pb_ext[0] >= 0.99 and pb_ext[1] >= 0.99 and occ_ext[1] > occ_ext[0] > 25.0
+
+
+def test_motif_deviations_continuous_16x_gc_skew_and_single_motif():
+    """Verify continuous 2D Stieltjes motif deviations stay N(0, 1) under continuous 16x GC skew & 1-motif input."""
+    rng = np.random.default_rng(9202)
+    N, P = 600, 3000
+    chroms = np.repeat(["chr1", "chr2"], P // 2)
+    starts = np.tile(np.arange(P // 2, dtype=np.int32) * 256, 2)
+    widths = np.full(P, 256, dtype=np.int32)
+    gc = np.clip(rng.beta(4.0, 4.0, P), 0.15, 0.85).astype(np.float32)
+    for coupled in (False, True):
+        base = np.exp((2.0 * (gc - 0.5) if coupled else 0.0) + 0.8 * rng.standard_normal(P))
+        rows = []
+        for i in range(N):
+            tilt = np.exp((+2.0 if i < N // 2 else -2.0) * (gc - 0.5))
+            p = base * tilt
+            p /= p.sum()
+            rows.append(rng.poisson(1500 * p))
+        X = sp.csr_matrix(np.vstack(rows).astype(np.float32))
+        ds = intaglio.from_tile_matrix(X, chroms, starts, widths, feature_gc=gc, min_leaf_count=1)
+        p_hit = np.where(np.arange(40)[None, :] < 20, 0.25 * (1.0 - gc[:, None]) ** 3, 0.25 * gc[:, None] ** 3)
+        A40 = sp.csc_matrix((rng.random((P, 40)) < p_hit).astype(np.float32))
+        z40 = intaglio.compute_motif_deviations(ds, A40, [f"M{k}" for k in range(40)], seed=0).values
+        d40 = z40[: N // 2].mean(axis=0) - z40[N // 2 :].mean(axis=0)
+        assert abs(float(d40[:20].mean())) < 0.15, f"AT diff under continuous 16x GC skew (coupled={coupled}): {d40[:20].mean():.3f}"
+        assert abs(float(d40[20:].mean())) < 0.15, f"GC diff under continuous 16x GC skew (coupled={coupled}): {d40[20:].mean():.3f}"
+        z1 = intaglio.compute_motif_deviations(ds, A40[:, [35]], ["M35"], seed=0).values[:, 0]
+        d1 = float(z1[: N // 2].mean() - z1[N // 2 :].mean())
+        assert abs(d1) < 0.15, f"Single GC motif diff under 16x GC skew (coupled={coupled}): {d1:.3f}"
+        assert 0.85 <= float(z1.std()) <= 1.15, f"Single motif std miscalibrated: {z1.std():.3f}"
+
+
+def test_realistic_bimodal_open_dome_p_bind_null_and_recovery():
+    """Verify standalone p_bind does NOT fire on unbound 12x convex open domes with bimodal NFR+mononucleosome fragments."""
+    import gzip
+    from sklearn.metrics import roc_auc_score
+
+    rng = np.random.default_rng(778)
+    chrom_len = 250_000
+    bases = np.array(list("ACGT"))
+    cons = "CCACCAGGCAGG"
+    W = len(cons)
+    b2i = {"A": 0, "C": 1, "G": 2, "T": 3}
+    P_pwm = np.full((W, 4), 0.02, dtype=np.float32)
+    for j, ch in enumerate(cons):
+        P_pwm[j, b2i[ch]] = 0.94
+    lo = np.log2(P_pwm / 0.25).astype(np.float32)
+    ic = np.maximum(0.0, 2.0 + np.sum(P_pwm * np.log2(P_pwm), axis=1)).astype(np.float32)
+    motif = MotifPWM("M_TEST", "TESTTF", P_pwm, lo, ic, float(lo.max(1).sum()), float(lo.max(1).sum() * 0.75))
+
+    seqs, planted = {}, {}
+    for cname in ["chr1", "chr2"]:
+        arr = rng.integers(0, 4, size=chrom_len)
+        sites_c = []
+        for k in range(120):
+            pos = 5000 + k * 1800
+            for j, ch in enumerate(cons):
+                arr[pos + j] = b2i[ch]
+            sites_c.append((pos + W // 2, k < 40, k < 80))
+        seqs[cname] = "".join(bases[arr])
+        planted[cname] = sites_c
+
+    with tempfile.TemporaryDirectory() as td:
+        fa_path = Path(td) / "ref.fa"
+        with open(fa_path, "w") as f:
+            for cn, sq in seqs.items():
+                f.write(f">{cn}\n{sq}\n")
+        frag_path = Path(td) / "frags.tsv.gz"
+        barcodes = [f"BC{i}" for i in range(40)]
+        all_frags = []
+        for cn in ["chr1", "chr2"]:
+            rate = np.ones(chrom_len, dtype=np.float64)
+            rate[:500] = 0.0
+            rate[-500:] = 0.0
+            for ctr, is_b, is_o in planted[cn]:
+                if is_o:
+                    dx = np.arange(-180, 181)
+                    rate[ctr - 180 : ctr + 181] *= (1.0 + 12.0 * np.exp(-0.5 * (dx / 45.0) ** 2))
+                if is_b:
+                    dx = np.arange(-15, 16)
+                    rate[ctr - 15 : ctr + 16] *= (1.0 - 0.80 * np.exp(-0.5 * (dx / 5.5) ** 2))
+            # Exact non-saturated paired-insertion convex dome sampling (no flat-top clipping!)
+            rmax2 = float(rate.max() ** 2)
+            s_acc, e_acc = [], []
+            n_got, n_target = 0, 200_000
+            while n_got < n_target:
+                nc = max(200_000, (n_target - n_got) * 20)
+                mids = rng.integers(500, chrom_len - 500, size=nc)
+                is_sh = rng.random(nc) < 0.60
+                lens = np.where(is_sh, rng.integers(45, 115, nc), rng.integers(155, 225, nc))
+                s_c = mids - lens // 2
+                e_c = s_c + lens
+                keep = rng.random(nc) < ((rate[s_c] * rate[e_c]) / rmax2)
+                s_acc.append(s_c[keep])
+                e_acc.append(e_c[keep])
+                n_got += int(keep.sum())
+            s = np.concatenate(s_acc)[:n_target]
+            e = np.concatenate(e_acc)[:n_target]
+            cells = rng.integers(0, 40, size=s.size)
+            ord_f = np.argsort(s)
+            for ss, ee, cc in zip(s[ord_f], e[ord_f], cells[ord_f]):
+                all_frags.append((cn, int(ss), int(ee), barcodes[int(cc)]))
+        with gzip.open(frag_path, "wt") as gz:
+            for cn, s, e, bc in all_frags:
+                gz.write(f"{cn}\t{s}\t{e}\t{bc}\t1\n")
+        ds = intaglio.ingest_fragments(
+            frag_path, barcodes, {"chr1": chrom_len, "chr2": chrom_len},
+            fasta_path=fa_path, shard_dir=Path(td) / "sh", leaf_bp=256,
+        )
+        tn5 = intaglio.fit_tn5_bias_model(ds, fasta_path=fa_path, k_candidates=(6,))
+        df, _ = intaglio.footprint_tfs(ds, tn5, [motif], alpha=0.05)
+
+    y_t, y_pb, y_occ = [], [], []
+    for cn in ["chr1", "chr2"]:
+        sub = df[df["chrom"] == cn]
+        for ctr, is_b, is_o in planted[cn]:
+            if not is_o:
+                continue
+            m = np.abs(sub["center"].values - ctr) <= 4
+            if np.any(m):
+                y_t.append(1 if is_b else 0)
+                y_pb.append(float(sub.loc[m, "p_bind"].max()))
+                y_occ.append(float(sub.loc[m, "occupancy_score"].max()))
+    y_t = np.array(y_t)
+    y_pb = np.array(y_pb)
+    y_occ = np.array(y_occ)
+    assert float((y_pb[y_t == 0] >= 0.5).mean()) <= 0.05, f"Unbound bimodal dome fired p_bind>=0.5: {(y_pb[y_t==0]>=0.5).mean():.3f}"
+    assert float(roc_auc_score(y_t, y_occ)) >= 0.90, f"Bimodal dome occupancy_score AUROC too low: {roc_auc_score(y_t, y_occ):.3f}"
+
+
+def test_uniform_fragment_lengths_no_nucleosome_periodicity():
+    """Verify flat uniform fragment lengths return has_nucleosome_periodicity=False while bimodal ATAC returns True."""
+    rng = np.random.default_rng(77)
+    lens_u = rng.integers(50, 800, size=100_000)
+    h_u = np.bincount(lens_u, minlength=1024).astype(np.int64)
+    p_u = intaglio.fragments.infer_fragment_physics(h_u)
+    assert p_u.has_nucleosome_periodicity is False
+
+    # Realistic bimodal NFR (~60 bp) + mono-nucleosome (~195 bp) + di-nucleosome (~380 bp)
+    l_nfr = np.clip(rng.normal(60, 18, 60_000).astype(int), 25, 130)
+    l_mono = np.clip(rng.normal(195, 22, 30_000).astype(int), 140, 270)
+    l_di = np.clip(rng.normal(380, 30, 10_000).astype(int), 300, 480)
+    h_b = np.bincount(np.concatenate([l_nfr, l_mono, l_di]), minlength=1024).astype(np.int64)
+    p_b = intaglio.fragments.infer_fragment_physics(h_b)
+    assert p_b.has_nucleosome_periodicity is True
+
+
+def test_ingest_fragments_pure_python_fallback():
+    """Verify pure-Python ingest_fragments fallback matches native C++20 output (counts, collisions, len_hist)."""
+    import gzip
+    import warnings
+    with tempfile.TemporaryDirectory() as td:
+        fp = Path(td) / "tiny.tsv.gz"
+        with gzip.open(fp, "wt") as f:
+            for i in range(10):
+                for j in range(20):
+                    # Include overlapping fragments to exercise collision parity too
+                    s = 1000 + j * 40
+                    f.write(f"chr1\t{s}\t{s + 120}\tC{i}\t1\n")
+        bcs = [f"C{i}" for i in range(10)]
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            ds_py = intaglio.fragments._ingest_fragments_python_fallback(
+                fp, bcs, {"chr1": 100_000}, fasta_path=None, shard_dir=None, leaf_bp=256, min_leaf_count=2
+            )
+        assert ds_py.X_leaf.shape[0] == 10 and int(ds_py.cell_nfrag.sum()) == 200 and ds_py.X_leaf.shape[1] > 0
+        assert any(issubclass(w.category, RuntimeWarning) for w in rec)
+        if intaglio._native.get_native_lib() is not None:
+            ds_cpp = intaglio.ingest_fragments(fp, bcs, {"chr1": 100_000}, leaf_bp=256, min_leaf_count=2)
+            assert np.array_equal(ds_py.X_leaf.toarray(), ds_cpp.X_leaf.toarray())
+            assert np.array_equal(ds_py.cell_nfrag, ds_cpp.cell_nfrag)
+            assert np.array_equal(ds_py.cell_collisions, ds_cpp.cell_collisions)
+            assert np.array_equal(ds_py.physics.len_hist, ds_cpp.physics.len_hist)
+
+
+def test_linking_distance_weighted_fdr_and_heavy_tail_null():
+    """Verify pure-empirical distance-weighted linking controls FDR with planted links and stays calibrated on NB nulls."""
+    rng = np.random.default_rng(4242)
+    n_cells, n_bins = 400, 1600
+    chroms = np.repeat(["chr1", "chr2", "chr3", "chr4"], n_bins // 4)
+    starts = np.tile(np.arange(n_bins // 4, dtype=np.int32) * 256, 4)
+    widths = np.full(n_bins, 256, dtype=np.int32)
+    gc = np.full(n_bins, 0.5, dtype=np.float32)
+    tss = pd.DataFrame({
+        "chrom": np.repeat(["chr1", "chr2", "chr3", "chr4"], 15),
+        "tss": np.tile(np.linspace(5000, 90000, 15, dtype=int), 4),
+        "gene_name": [f"G{i}" for i in range(60)],
+    })
+    # 1. Heavy-tailed NB pure null -> 0 false significant links
+    ds_nb = intaglio.from_tile_matrix(
+        sp.csr_matrix(rng.negative_binomial(0.3, 0.85, size=(n_cells, n_bins)).astype(np.float32)),
+        chroms, starts, widths, feature_gc=gc, min_leaf_count=1,
+    )
+    Y_nb = sp.csc_matrix(rng.negative_binomial(0.3, 0.85, size=(n_cells, 60)).astype(np.float32))
+    lk_nb = intaglio.link_enhancers_to_genes(ds_nb, tss, rna_counts=Y_nb, rna_gene_names=tss["gene_name"].tolist(), alpha=0.05, seed=0)
+    assert (int(lk_nb["significant"].sum()) if len(lk_nb) else 0) == 0
+
+    # 2. Planted true cis links -> high recall and controlled realized FDR across 5 seeds
+    fdrs, recs = [], []
+    for sd in range(5):
+        rs = np.random.default_rng(5100 + sd)
+        X_m = rs.poisson(0.5, size=(n_cells, n_bins)).astype(np.float32)
+        Y_m = rs.poisson(0.5, size=(n_cells, 60)).astype(np.float32)
+        true_pairs = set()
+        for g in range(20):
+            cid = g // 15
+            tpos = int(tss.iloc[g]["tss"])
+            el = cid * 400 + int(np.clip(tpos // 256 + 4, 0, 399))
+            lat = (rs.random(n_cells) < 0.25).astype(np.float32)
+            X_m[:, el] += rs.poisson(4.0 * lat)
+            Y_m[:, g] += rs.poisson(4.0 * lat)
+            true_pairs.add((int(starts[el]), f"G{g}"))
+        ds_p = intaglio.from_tile_matrix(sp.csr_matrix(X_m), chroms, starts, widths, feature_gc=gc, min_leaf_count=1)
+        lk = intaglio.link_enhancers_to_genes(ds_p, tss, rna_counts=sp.csc_matrix(Y_m), rna_gene_names=tss["gene_name"].tolist(), alpha=0.05, seed=sd)
+        sig_df = lk[lk["significant"]]
+        tp_c = sum(1 for row in sig_df.itertuples() if (int(row.start), str(row.gene_name)) in true_pairs)
+        fp_c = len(sig_df) - tp_c
+        fdrs.append(fp_c / max(len(sig_df), 1))
+        recs.append(tp_c / 20.0)
+    assert float(np.mean(recs)) >= 0.90, f"Planted link recall too low: {np.mean(recs):.3f}"
+    assert float(np.mean(fdrs)) <= 0.10, f"Planted link realized FDR inflated: {np.mean(fdrs):.3f}"

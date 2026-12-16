@@ -26,7 +26,7 @@ def link_enhancers_to_genes(
     rna_gene_names: Optional[Sequence[str]] = None,
     elements_df: Optional[pd.DataFrame] = None,
     max_cis_bp: int = 1_000_000,
-    n_trans_per_gene: int = 2000,
+    n_trans_per_gene: int = 5000,
     alpha: float = 0.05,
     seed: int = 0,
 ) -> pd.DataFrame:
@@ -278,8 +278,12 @@ def link_enhancers_to_genes(
             var = np.maximum(pi_e * r_g_sq_gc[eb], 1e-12)
             return num / np.sqrt(var)
 
-        z_cis = _score_elements(cis_e)
-        z_trans = _score_elements(trans_e)
+        z_cis_raw = _score_elements(cis_e)
+        z_trans_raw = _score_elements(trans_e)
+        mu_gt = float(np.mean(z_trans_raw))
+        sd_gt = max(1.0, float(np.std(z_trans_raw)))
+        z_cis = (z_cis_raw - mu_gt) / sd_gt
+        z_trans = (z_trans_raw - mu_gt) / sd_gt
         trans_z_all.append(z_trans)
 
         dists = np.abs(el_mid[cis_e] - g_tss)
@@ -306,7 +310,7 @@ def link_enhancers_to_genes(
     zt_sorted = np.sort(np.concatenate(trans_z_all))
     n_zt = float(zt_sorted.size)
 
-    # 4. Pure empirical trans-chromosome null p-values (no parametric Gaussian tail extrapolation!)
+    # 4. Pure empirical trans-chromosome null p-values (zero parametric tail extrapolation!)
     idx_t = np.searchsorted(zt_sorted, z_cis_all, side="left")
     n_ge = n_zt - idx_t
     p_trans = (n_ge + 1.0) / (n_zt + 1.0)
@@ -334,11 +338,25 @@ def link_enhancers_to_genes(
     # Exact untrimmed excess above 1% trans baseline -> naturally 0.0 everywhere under pure null!
     pi_cis_d = np.clip((rate_at_d - 0.01) / np.maximum(rate_at_d, 0.01), 0.0, 0.99)
 
-    # 6. UNTRIMMED Benjamini-Hochberg FDR using FULL m_all = n_total_cis_tested (not just candidates!)
-    ord_p = np.argsort(p_trans)
-    ranks = np.arange(1, p_trans.size + 1, dtype=np.float64)
-    q_s = np.minimum(1.0, np.minimum.accumulate((p_trans[ord_p] * float(n_total_cis_tested) / ranks)[::-1])[::-1])
-    qvals = np.empty_like(p_trans)
+    # 6. UNTRIMMED distance-weighted Benjamini-Hochberg FDR across ALL n_total_cis_tested pairs:
+    #    weights each distance bin by its untrimmed monotone cis-enrichment prior pi_bin[b] + 0.01, normalized so
+    #    the exact average weight across ALL n_total_cis_tested pairs equals 1.000 (on pure null: w == 1.0!).
+    bin_centers = 0.5 * (dbin_edges[:-1] + dbin_edges[1:])
+    if len(bin_mid) >= 2:
+        rate_bin_all = iso.predict(bin_centers)
+    else:
+        rate_bin_all = np.full(n_dbins, float(n_exceed_bin.sum()) / max(float(n_total_cis_tested), 1.0))
+    pi_bin_all = np.clip((rate_bin_all - 0.01) / np.maximum(rate_bin_all, 0.01), 0.0, 0.99)
+    raw_w_bin = pi_bin_all + 0.01
+    mean_w_all = float(np.sum(n_tested_per_dbin * raw_w_bin)) / max(float(n_total_cis_tested), 1.0)
+    w_bin = raw_w_bin / max(mean_w_all, 1e-12)
+    w_cand = w_bin[cand_db]
+    p_ihw = np.minimum(1.0, p_trans / np.maximum(w_cand, 1e-6))
+
+    ord_p = np.argsort(p_ihw)
+    ranks = np.arange(1, p_ihw.size + 1, dtype=np.float64)
+    q_s = np.minimum(1.0, np.minimum.accumulate((p_ihw[ord_p] * float(n_total_cis_tested) / ranks)[::-1])[::-1])
+    qvals = np.empty_like(p_ihw)
     qvals[ord_p] = q_s
 
     sig = qvals <= alpha

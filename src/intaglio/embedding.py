@@ -342,8 +342,8 @@ def _ortho_gpu(Y_t):
     return Y_t
 
 
-def _lanczos_spectral_norm_cpu(mv_fn, n_feat: int, max_steps: int = 24, tol: float = 1e-3, seed: int = 0) -> float:
-    """Converged symmetric Lanczos algorithm for spectral norm ||C||_2 to relative tolerance tol."""
+def _lanczos_spectral_norm_cpu(mv_fn, n_feat: int, max_steps: int = 40, tol: float = 3e-4, seed: int = 0) -> float:
+    """Converged symmetric Lanczos algorithm for positive upper spectral edge lambda_max(C) to relative tolerance tol."""
     rng = np.random.default_rng(seed)
     q = rng.standard_normal(n_feat).astype(np.float64)
     q /= max(float(np.linalg.norm(q)), 1e-12)
@@ -364,7 +364,7 @@ def _lanczos_spectral_norm_cpu(mv_fn, n_feat: int, max_steps: int = 24, tol: flo
             if betas:
                 b_arr = np.array(betas, dtype=np.float64)
                 T += np.diag(b_arr, 1) + np.diag(b_arr, -1)
-            top = float(np.max(np.abs(np.linalg.eigvalsh(T))))
+            top = float(np.max(np.linalg.eigvalsh(T)))
             if prev_top > 0.0 and abs(top - prev_top) / max(top, 1e-15) < tol:
                 return top
             prev_top = top
@@ -377,11 +377,11 @@ def _lanczos_spectral_norm_cpu(mv_fn, n_feat: int, max_steps: int = 24, tol: flo
     if betas:
         b_arr = np.array(betas[: len(alphas) - 1], dtype=np.float64)
         T += np.diag(b_arr, 1) + np.diag(b_arr, -1)
-    return float(np.max(np.abs(np.linalg.eigvalsh(T))))
+    return float(np.max(np.linalg.eigvalsh(T)))
 
 
-def _lanczos_spectral_norm_gpu(mv_fn, n_feat: int, dev, max_steps: int = 24, tol: float = 1e-3, seed: int = 0) -> float:
-    """Converged GPU symmetric Lanczos algorithm for spectral norm ||C||_2 to relative tolerance tol."""
+def _lanczos_spectral_norm_gpu(mv_fn, n_feat: int, dev, max_steps: int = 40, tol: float = 3e-4, seed: int = 0) -> float:
+    """Converged GPU symmetric Lanczos algorithm for positive upper spectral edge lambda_max(C) to relative tolerance tol."""
     import torch
     g = torch.Generator(device=dev).manual_seed(int(seed))
     q = torch.randn(n_feat, generator=g, device=dev, dtype=torch.float32)
@@ -403,7 +403,7 @@ def _lanczos_spectral_norm_gpu(mv_fn, n_feat: int, dev, max_steps: int = 24, tol
             if betas:
                 b_arr = np.array(betas, dtype=np.float64)
                 T += np.diag(b_arr, 1) + np.diag(b_arr, -1)
-            top = float(np.max(np.abs(np.linalg.eigvalsh(T))))
+            top = float(np.max(np.linalg.eigvalsh(T)))
             if prev_top > 0.0 and abs(top - prev_top) / max(top, 1e-15) < tol:
                 return top
             prev_top = top
@@ -416,7 +416,7 @@ def _lanczos_spectral_norm_gpu(mv_fn, n_feat: int, dev, max_steps: int = 24, tol
     if betas:
         b_arr = np.array(betas[: len(alphas) - 1], dtype=np.float64)
         T += np.diag(b_arr, 1) + np.diag(b_arr, -1)
-    return float(np.max(np.abs(np.linalg.eigvalsh(T))))
+    return float(np.max(np.linalg.eigvalsh(T)))
 
 
 def _solve_hollow_spectrum(
@@ -431,11 +431,18 @@ def _solve_hollow_spectrum(
     use_cuda: bool = False,
     cuda_cache: Optional[_CudaDirectCache] = None,
 ) -> Tuple[float, np.ndarray, np.ndarray]:
-    """Converged Rademacher-Hollow mirror-null edge (Lanczos to tol=1e-3 over 4 draws)
+    """Converged Rademacher-Hollow mirror-null edge (Lanczos to tol=3e-4 over 4 draws)
     and self-stopping converged eigensolve of C_bio (independent of max_rank whenever K* < max_rank).
     """
     n_cells, n_feat = X_csr.shape
-    tw_factor = 1.0 + 3.0 * (max(float(n_cells), 2.0) ** (-2.0 / 3.0))
+    # Exact Johnstone (2001) Theorem 1.1 hollow Marchenko-Pastur Tracy-Widom relative edge width:
+    # sigma_NP = (sqrt(N) + sqrt(P)) * (N^{-1/2} + P^{-1/2})^{1/3}, hollow upper edge mu_NP - N = 2*sqrt(N*P) + P.
+    # Smoothly governs finite-sample edge fluctuations across ALL (N, P) aspect ratios with zero N-threshold switches!
+    _nf = max(float(n_cells), 2.0)
+    _pf = max(float(n_feat), 2.0)
+    _sqn, _sqp = float(np.sqrt(_nf)), float(np.sqrt(_pf))
+    _tw_rel = ((_sqn + _sqp) * ((1.0 / _sqn + 1.0 / _sqp) ** (1.0 / 3.0))) / (2.0 * _sqn * _sqp + _pf)
+    tw_factor = 1.0 + 3.5 * _tw_rel
 
     if use_cuda:
         import torch
@@ -449,7 +456,7 @@ def _solve_hollow_spectrum(
             rs = seed + 17 + 99991 * draw
             e_d = _lanczos_spectral_norm_gpu(
                 lambda V_t, _rs=rs: _hollow_matvec_cuda_tensor(cache, V_t, om_t, mode=1, seed=_rs),
-                n_feat, dev, max_steps=24, tol=1e-3, seed=seed + 7919 + 104729 * draw,
+                n_feat, dev, max_steps=40, tol=3e-4, seed=seed + 7919 + 104729 * draw,
             )
             edges.append(e_d)
         tau = float(max(edges)) * tw_factor
@@ -457,7 +464,7 @@ def _solve_hollow_spectrum(
         # 2. Fast exact top-eigenvalue screen via Lanczos: if lambda_1(C_bio) <= tau -> K* == 0 immediately!
         lam1_bio = _lanczos_spectral_norm_gpu(
             lambda V_t: _hollow_matvec_cuda_tensor(cache, V_t, om_t, mode=0),
-            n_feat, dev, max_steps=24, tol=1e-3, seed=seed + 101,
+            n_feat, dev, max_steps=40, tol=3e-4, seed=seed + 101,
         )
         if lam1_bio <= tau:
             return tau, np.array([lam1_bio], dtype=np.float64), np.zeros((n_feat, 0), dtype=np.float32)
@@ -496,14 +503,14 @@ def _solve_hollow_spectrum(
         rs = seed + 17 + 99991 * draw
         e_d = _lanczos_spectral_norm_cpu(
             lambda V, _rs=rs: _hollow_matvec_cpu_direct(X_csr, wf, V, B_gc, alpha_gc, omega, mode=1, seed=_rs),
-            n_feat, max_steps=24, tol=1e-3, seed=seed + 7919 + 104729 * draw,
+            n_feat, max_steps=40, tol=3e-4, seed=seed + 7919 + 104729 * draw,
         )
         edges.append(e_d)
     tau = float(max(edges)) * tw_factor
 
     lam1_bio = _lanczos_spectral_norm_cpu(
         lambda V: _hollow_matvec_cpu_direct(X_csr, wf, V, B_gc, alpha_gc, omega, mode=0),
-        n_feat, max_steps=24, tol=1e-3, seed=seed + 101,
+        n_feat, max_steps=40, tol=3e-4, seed=seed + 101,
     )
     if lam1_bio <= tau:
         return tau, np.array([lam1_bio], dtype=np.float64), np.zeros((n_feat, 0), dtype=np.float32)

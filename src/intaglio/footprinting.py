@@ -12,10 +12,9 @@ import scipy.sparse as sp
 from scipy.stats import norm
 
 from ._native import get_native_lib
-from .embedding import _build_gl4_gc_basis, _compute_cell_gl4_coeffs
 from .fragments import ChromatinDataset
 from .io import MotifPWM
-from .tn5_bias import Tn5BiasModel, fit_cell_gc_tilts
+from .tn5_bias import Tn5BiasModel
 
 
 _BASE_LUT = np.full(256, -1, dtype=np.int8)
@@ -196,58 +195,84 @@ def _fit_empirical_null_binding_posterior(
     z_acc: np.ndarray,
     pwm_norm: np.ndarray,
     is_closed_ctrl: np.ndarray,
-) -> np.ndarray:
-    """Continuous, monotone Empirical-Null Local False Discovery Rate occupancy posterior p_bind = 1 - lfdr.
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Continuous, monotone, NaN-safe, outlier-immune Empirical-Null lfdr occupancy posterior.
 
-    Derived strictly from deconvolved TF occupancy channels (steric protection z_fp and 2D V-plot
-    short-fragment spanning z_vspan — NOT raw chromatin openness z_acc, so unbound motifs inside open
-    enhancer domes remain cleanly separated from bound footprints!). Compares Silverman KDE f_obs(s)
-    against the exact KDE-convolved standard normal null N(0, 1 + bw^2) over the full observed range.
+    Combines steric core protection (`z_fp`) and 2D V-plot short-fragment spanning (`z_vspan`)
+    via equal-weight Stouffer summation `(z_fp + z_vspan) / sqrt(2)` (excluding raw openness
+    `z_acc`), then evaluates Silverman KDE with a robust scale `min(std, IQR / 1.349)` over a
+    quantile-bounded grid `[q0.1%, q99.9%]` with analytic normal tail extension against the
+    KDE-convolved standard normal null `N(0, 1 + bw^2)`.
+    Returns `(p_bind [float64], occupancy_score [float64])`.
     """
     from sklearn.isotonic import IsotonicRegression
 
-    n = z_fp.size
-    if n == 0:
-        return np.zeros(0, dtype=np.float32)
-
     zf = np.asarray(z_fp, dtype=np.float64)
     zv = np.asarray(z_vspan, dtype=np.float64)
+    n = zf.size
+    if n == 0:
+        z0 = np.zeros(0, dtype=np.float64)
+        return z0, z0
+
     finite = np.isfinite(zf) & np.isfinite(zv)
     if int(finite.sum()) < 5:
-        return np.zeros(n, dtype=np.float32)
+        z0 = np.zeros(n, dtype=np.float64)
+        return z0, z0
 
-    # Combine calibrated steric footprint z_fp and 2D V-span z_vspan (both ~N(0, 1) on unbound sites,
-    # including unbound motifs inside open domes and naked DNA!)
     has_vspan = float(np.std(zv[finite])) > 1e-6
-    S_cal = ((zf + zv) / np.sqrt(2.0)) if has_vspan else zf.copy()
+    S_cal = np.zeros(n, dtype=np.float64)
+    if has_vspan:
+        S_cal[finite] = (zf[finite] + zv[finite]) / np.sqrt(2.0)
+    else:
+        S_cal[finite] = zf[finite]
 
-    # Full observed range (never clips a lone extreme site at 99.9th percentile!)
-    lo_g = min(float(np.min(S_cal[finite])), -4.0) - 1.0
-    hi_g = max(float(np.max(S_cal[finite])), 4.0) + 1.0
+    sf = S_cal[finite]
+    q25, q75 = np.percentile(sf, [25.0, 75.0])
+    iqr_sd = (q75 - q25) / 1.3489795
+    raw_sd = float(np.std(sf))
+    s_scale = min(raw_sd, iqr_sd) if iqr_sd > 1e-6 else raw_sd
+    s_scale = max(s_scale, 0.5)
+    bw = max(0.30, 1.06 * s_scale * (max(float(sf.size), 2.0) ** (-0.2)))
+
+    # Bound KDE grid to robust quantiles [q0.1%, q99.9%] so extreme outliers never smear the bulk
+    qlo, qhi = np.percentile(sf, [0.1, 99.9])
+    lo_g = min(float(qlo), -4.0) - 1.0
+    hi_g = max(float(qhi), 4.0) + 1.0
     if hi_g - lo_g < 1e-3:
-        return np.zeros(n, dtype=np.float32)
+        return np.zeros(n, dtype=np.float64), S_cal
 
     n_grid = 512
     grid = np.linspace(lo_g, hi_g, n_grid)
     dx = grid[1] - grid[0]
-    hist, _ = np.histogram(S_cal[finite], bins=n_grid, range=(lo_g - 0.5 * dx, hi_g + 0.5 * dx), density=True)
-    # Silverman rule-of-thumb bandwidth on observed S_cal
-    bw = max(0.30, 1.06 * float(np.std(S_cal[finite])) * (max(float(finite.sum()), 2.0) ** (-0.2)))
-    rad = max(1, int(np.ceil(4.0 * bw / dx)))
+    in_g = sf[(sf >= lo_g - 0.5 * dx) & (sf <= hi_g + 0.5 * dx)]
+    hist, _ = np.histogram(in_g, bins=n_grid, range=(lo_g - 0.5 * dx, hi_g + 0.5 * dx), density=True)
+    hist *= float(in_g.size) / max(float(sf.size), 1.0)
+    rad = min(n_grid // 2 - 1, max(1, int(np.ceil(4.0 * bw / dx))))
     kx = np.arange(-rad, rad + 1, dtype=np.float64) * dx
     kern = np.exp(-0.5 * (kx / bw) ** 2)
     kern /= kern.sum()
     f_obs_grid = np.convolve(hist, kern, mode="same")
 
-    # EXACT KDE-convolved null density: if S ~ N(0, 1), then (S * G_bw) has density N(0, 1 + bw^2)!
-    f_null_grid = norm.pdf(grid, scale=np.sqrt(1.0 + bw * bw))
+    # KDE-convolved null log-density N(0, 1 + bw^2) evaluated in log-space
+    null_sd = np.sqrt(1.0 + bw * bw)
+    log_f_null = norm.logpdf(grid, scale=null_sd)
+    emp_floor = 1.0 / (max(float(sf.size), 10.0) * bw * np.sqrt(2.0 * np.pi))
+    log_f_obs = np.log(np.maximum(f_obs_grid, emp_floor))
+    neg_log_lfdr_grid = np.where(grid > 0.0, np.maximum(0.0, log_f_obs - log_f_null), 0.0)
+    neg_log_lfdr_grid = np.nan_to_num(neg_log_lfdr_grid, nan=0.0, posinf=50.0, neginf=0.0)
 
-    raw_p = np.where(grid > 0.0, np.clip(1.0 - f_null_grid / np.maximum(f_obs_grid, f_null_grid * 1e-6), 0.0, 1.0), 0.0)
-    iso = IsotonicRegression(increasing=True, y_min=0.0, y_max=1.0, out_of_bounds="clip")
-    iso.fit(grid, raw_p, sample_weight=np.maximum(f_obs_grid, 1e-6))
-    p_bind = iso.predict(S_cal)
-    p_bind = np.where(finite & (S_cal > 0.0), p_bind, 0.0)
-    return np.clip(p_bind, 0.0, 1.0).astype(np.float32)
+    iso = IsotonicRegression(increasing=True, y_min=0.0, y_max=50.0, out_of_bounds="clip")
+    iso.fit(grid, neg_log_lfdr_grid, sample_weight=np.maximum(f_obs_grid, 1e-6))
+
+    nl_f = iso.predict(np.clip(sf, lo_g, hi_g))
+    beyond = sf > hi_g
+    if np.any(beyond):
+        extra = np.maximum(0.0, (sf[beyond] ** 2 - hi_g ** 2) / (2.0 * null_sd * null_sd))
+        nl_f[beyond] = np.minimum(50.0, nl_f[beyond] + extra)
+
+    p_bind = np.zeros(n, dtype=np.float64)
+    p_bind[finite] = np.where(sf > 0.0, -np.expm1(-np.clip(nl_f, 0.0, 36.0)), 0.0)
+    return np.clip(p_bind, 0.0, 1.0), S_cal
 
 
 def footprint_tfs(
@@ -287,8 +312,6 @@ def footprint_tfs(
     lens_grid = np.arange(nfr_max + 1, dtype=np.float64)
 
     def geom_span_prob(hw: int) -> float:
-        # For a fragment of length l with midpoint uniformly in [-R_nfr, +R_nfr],
-        # it spans strictly across [-hw, +hw] iff |mid| < (l/2 - hw) => prob = max(0, l - 2*hw) / (2*R_nfr)
         p = float(np.sum(h_short * np.maximum(0.0, lens_grid - 2.0 * hw)) / max(2.0 * R_nfr, 1.0))
         return float(np.clip(p, 0.01, 0.90))
 
@@ -352,6 +375,7 @@ def footprint_tfs(
             s_mid = np.zeros(0, dtype=np.int32)
             s_tL = np.zeros(0, dtype=np.int32)
             s_tR = np.zeros(0, dtype=np.int32)
+
 
         # Build scan regions on this chrom: all open leaves + matched closed-chromatin control leaves
         cmask = dataset.leaf_chrom_idx == cid
@@ -464,7 +488,7 @@ def footprint_tfs(
     df = pd.concat(all_rows, ignore_index=True)
 
     # =========================================================================
-    # DOUBLE-LOCK NULL GUARD (kills >8-mer DNA shape bias & high-depth k-mer residuals!)
+    # Leave-one-chromosome-out motif residual and Beta-Binomial dispersion calibration
     # =========================================================================
     # 1. Leave-one-chromosome-out closed-chromatin residual bias rho_f per motif:
     #    On closed/unbound motif instances, E[U_fp / T_m] should be 0; any nonzero mean
@@ -472,7 +496,8 @@ def footprint_tfs(
     z_fp = np.zeros(len(df), dtype=np.float64)
     z_vspan = np.zeros(len(df), dtype=np.float64)
     z_acc = np.zeros(len(df), dtype=np.float64)
-    p_bind = np.zeros(len(df), dtype=np.float32)
+    occ_score = np.zeros(len(df), dtype=np.float64)
+    p_bind = np.zeros(len(df), dtype=np.float64)
 
     # Global background Beta-Binomial overdispersion kappa_0 estimated on closed control sites
     # Under U^2 / V_pois = 1 + T / kappa_0 -> estimate excess slope cleanly!
@@ -505,8 +530,6 @@ def footprint_tfs(
         is_ctrl = sub["is_closed_ctrl"].values
         chrom_s = sub["chrom"].values
 
-        # Continuous Huber-capped background weight per site (zero discrete regime switch!):
-        # Closed/low-depth sites get full weight ~1, high-depth open summits are capped smoothly at med_T/T!
         med_T_m = float(np.median(T[T >= 1])) if np.any(T >= 1) else 1.0
         w_bg = np.where(T >= 3, np.minimum(1.0, med_T_m / np.maximum(T, 1.0)) * np.where(is_ctrl, 1.0, 0.25), 0.0)
         rho_site = np.zeros_like(U)
@@ -531,11 +554,9 @@ def footprint_tfs(
                     p_span_cal[m_c] = np.clip((nsp_tr + 10.0 * p_span_cal[m_c]) / (nloc_tr + 10.0), 0.01, 0.95)
 
         U_cal = U - rho_site * T
-        # Exact Beta-Binomial overdispersed variance: V_eff = V_pois * (1 + T / kappa_0)
         V_eff = V_pois * (1.0 + T * inv_kappa0)
         zf = np.where((T >= 5) & (V_eff > 1e-12), U_cal / np.sqrt(np.maximum(V_eff, 1e-12)), 0.0)
 
-        # 2D V-plot short-fragment spanning z-score against calibrated null p_span_cal
         v_sp = Nloc * p_span_cal * (1.0 - p_span_cal) * (1.0 + Nloc * inv_kappa0)
         zv = np.where((Nloc >= 5) & (v_sp > 1e-12), (Nsp - Nloc * p_span_cal) / np.sqrt(np.maximum(v_sp, 1e-12)), 0.0)
 
@@ -548,12 +569,17 @@ def footprint_tfs(
         z_fp[idx] = zf
         z_vspan[idx] = zv
         z_acc[idx] = za
-        p_bind[idx] = _fit_empirical_null_binding_posterior(zf, zv, za, sub["pwm_norm"].values, is_ctrl)
+        pb_m, occ_m = _fit_empirical_null_binding_posterior(
+            zf, zv, za, sub["pwm_norm"].values, is_ctrl,
+        )
+        p_bind[idx] = pb_m
+        occ_score[idx] = occ_m
 
     df["z_fp"] = z_fp.astype(np.float32)
     df["z_vspan"] = z_vspan.astype(np.float32)
     df["z_acc"] = z_acc.astype(np.float32)
-    df["p_bind"] = p_bind.astype(np.float32)
+    df["occupancy_score"] = occ_score.astype(np.float64)
+    df["p_bind"] = p_bind.astype(np.float64)
 
     # One-sided BH q-values computed strictly on tested sites (total_cuts >= 5); untested sites get q = 1.0
     tested = df["total_cuts"].values >= 5
@@ -586,6 +612,53 @@ def footprint_tfs(
     return df, summary
 
 
+def _fit_gc_cubic_in_acc_strata(
+    gc_vals: np.ndarray,
+    la_vals: np.ndarray,
+    mass: np.ndarray,
+    n_acc: int = 8,
+    n_gc: int = 16,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int, int, np.ndarray, np.ndarray]:
+    """Partition open chromatin into n_acc log-accessibility strata x n_gc GC bins with orthonormal cubic GC basis."""
+    n = gc_vals.size
+    q_a = np.unique(np.quantile(la_vals, np.linspace(0.0, 1.0, n_acc + 1))) if n >= 16 else np.array([0.0, 1.0])
+    if q_a.size <= 2:
+        acc_id = np.zeros(n, dtype=np.int32)
+        n_a = 1
+    else:
+        acc_id = np.clip(np.digitize(la_vals, q_a[1:-1]), 0, q_a.size - 2).astype(np.int32)
+        n_a = int(q_a.size - 1)
+
+    q_g = np.unique(np.quantile(gc_vals, np.linspace(0.0, 1.0, n_gc + 1))) if n > 1 else np.array([0.0, 1.0])
+    if q_g.size <= 2:
+        gc_id = np.zeros(n, dtype=np.int32)
+        n_g = 1
+    else:
+        gc_id = np.clip(np.digitize(gc_vals, q_g[1:-1]), 0, q_g.size - 2).astype(np.int32)
+        n_g = int(q_g.size - 1)
+
+    cell_2d = acc_id * n_g + gc_id
+    g_w = np.bincount(gc_id, weights=mass, minlength=n_g).astype(np.float64)
+    g_w_norm = g_w / max(float(g_w.sum()), 1e-12)
+    g_bar = np.bincount(gc_id, weights=mass * gc_vals, minlength=n_g) / np.maximum(g_w, 1e-12)
+    g_mu = float(np.sum(g_w_norm * g_bar))
+    g_sd = max(float(np.sqrt(np.sum(g_w_norm * (g_bar - g_mu) ** 2))), 1e-6)
+    g0 = (g_bar - g_mu) / g_sd
+
+    raw = np.column_stack([g0, g0 ** 2, g0 ** 3])
+    Q_cols = []
+    for k in range(raw.shape[1]):
+        v = raw[:, k].copy()
+        v -= float(np.sum(g_w_norm * v))
+        for q in Q_cols:
+            v -= float(np.sum(g_w_norm * v * q)) * q
+        nrm = float(np.sqrt(np.sum(g_w_norm * v * v)))
+        if nrm > 1e-5:
+            Q_cols.append(v / nrm)
+    Q_gc = np.column_stack(Q_cols) if Q_cols else np.zeros((n_g, 1), dtype=np.float64)
+    return acc_id, gc_id, cell_2d, n_a, n_g, g_w_norm, Q_gc
+
+
 def compute_motif_deviations(
     dataset: ChromatinDataset,
     leaf_motif_affinity: sp.spmatrix,
@@ -593,11 +666,12 @@ def compute_motif_deviations(
     leaf_decoy_affinity: Optional[sp.spmatrix] = None,
     seed: int = 0,
 ) -> pd.DataFrame:
-    """Analytical, peak-free, zero-Monte-Carlo single-cell motif deviation z-scores (replacing chromVAR).
+    """Analytical, peak-free, zero-Monte-Carlo single-cell motif deviation z-scores.
 
-    Integrates motif affinity analytically against each cell's exact Tn5 + fragment-GC null measure
-    via 4-point Gauss-Legendre quadrature (O(nnz) streaming for 1M+ cells), and calibrates per-cell
-    dispersion strictly against dinucleotide-shuffled decoy motifs -> exact N(0, 1) under all nulls!
+    Conditions directly on each cell's observed open-weighted fragment mass across 8 log-accessibility
+    strata (reducing step-function promoter/enhancer FRiP shifts) while applying a smooth per-cell
+    cubic Stieltjes exponential-family GC tilt across 16 fine GC bins inside every accessibility
+    stratum. Calibrates residual per-cell overdispersion against independent decoys.
     """
     X_csr = dataset.X_leaf.tocsr().astype(np.float32)
     n_cells, n_leaves = X_csr.shape
@@ -606,70 +680,122 @@ def compute_motif_deviations(
         raise ValueError(f"leaf_motif_affinity has {A.shape[0]} rows, expected {n_leaves} leaves.")
     n_motifs = A.shape[1]
 
-    # Fit per-cell Empirical-Bayes Stieltjes GC tilts + exact corpus leaf distribution
-    eta, h_gl4, gc_bin_id, hist_P, _ = fit_cell_gc_tilts(dataset, use_huber_background=True)
     leaf_counts = np.asarray(X_csr.sum(axis=0)).ravel().astype(np.float64)
-    S_tot = max(float(leaf_counts.sum()), 1.0)
-    pi_emp = leaf_counts / S_tot
-
-    # Continuous Empirical-Bayes open-chromatin enrichment weight w_open in [0, 1] (zero discrete branch!):
-    # Smoothly downweights dead heterochromatin (c_j <= mean) so AT-rich heterochromatin does not confound
-    # AT-rich motifs (e.g. GATA3), while preserving exact N(0, 1) null calibration under pi_emp * h_i(g)!
     pos_c = leaf_counts[leaf_counts > 0]
     mean_c = float(np.mean(pos_c)) if pos_c.size > 0 else 1.0
     excess = np.maximum(0.0, leaf_counts - mean_c)
-    w_open = (excess / (excess + np.sqrt(max(mean_c, 1.0)))).astype(np.float32)
+    w_open = (excess / (excess + np.sqrt(max(mean_c, 1.0)))).astype(np.float64)
     if float(w_open.sum()) < 1.0:
-        w_open = np.ones(n_leaves, dtype=np.float32)
-    W_open_diag = sp.diags(w_open, format="csc")
+        w_open = np.ones(n_leaves, dtype=np.float64)
 
-    B_leaf_gl4, gl4_mass = _build_gl4_gc_basis(gc_bin_id, pi_emp, n_bins=hist_P.shape[0])
-    alpha_gl4 = _compute_cell_gl4_coeffs(h_gl4, gl4_mass).astype(np.float64)
-    n_frag = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64)
+    nz_w = w_open > 0.0
+    X_o = X_csr[:, nz_w].tocsr()
+    A_o = A[nz_w, :].tocsc()
+    wo = w_open[nz_w]
+    ct_o = leaf_counts[nz_w]
+    gc_o = dataset.leaf_gc[nz_w].astype(np.float64)
+    la_o = np.log1p(ct_o)
+    n_o = int(wo.size)
+
+    mass_o = ct_o * wo
+    acc_id, gc_id, cell_2d, n_a, n_g, _, Q_gc = _fit_gc_cubic_in_acc_strata(gc_o, la_o, mass_o, n_acc=8, n_gc=16)
+    n_2d = n_a * n_g
+
+    X_ow = X_o.multiply(wo.astype(np.float32)).tocsr()
+    S_2d = sp.csc_matrix(
+        (np.ones(n_o, dtype=np.float32), (np.arange(n_o, dtype=np.int32), cell_2d)),
+        shape=(n_o, n_2d),
+    )
+    N_i2d = np.asarray((X_ow @ S_2d).toarray(), dtype=np.float64)
+    N_iag = N_i2d.reshape(n_cells, n_a, n_g)
+    N_ia = N_iag.sum(axis=2)
+    n_tot_w = N_ia.sum(axis=1)
+
+    mass_2d = np.bincount(cell_2d, weights=mass_o, minlength=n_2d).reshape(n_a, n_g).astype(np.float64)
+    pi_base = mass_2d / np.maximum(mass_2d.sum(axis=1, keepdims=True), 1e-12)
+
+    s_gc = N_iag.sum(axis=1) @ Q_gc
+    d_q = Q_gc.shape[1]
+    eta = np.zeros((n_cells, d_q), dtype=np.float64)
+    lam_eb = 0.25
+    for _ in range(10):
+        logits_g = np.clip(eta @ Q_gc.T, -12.0, 12.0)
+        logits_g -= logits_g.max(axis=1, keepdims=True)
+        exp_g = np.exp(logits_g)
+        w_iag = pi_base[None, :, :] * exp_g[:, None, :]
+        p_iag = w_iag / np.maximum(w_iag.sum(axis=2, keepdims=True), 1e-15)
+        mu_iaq = np.einsum("nag,gq->naq", p_iag, Q_gc)
+        exp_s = np.einsum("na,naq->nq", N_ia, mu_iaq)
+        grad = s_gc - exp_s - lam_eb * eta
+        QtpQ_ia = np.einsum("nag,gp,gq->napq", p_iag, Q_gc, Q_gc)
+        cov_ia = QtpQ_ia - mu_iaq[:, :, :, None] * mu_iaq[:, :, None, :]
+        H = np.einsum("na,napq->npq", N_ia, cov_ia)
+        H[:, np.arange(d_q), np.arange(d_q)] += lam_eb + 1e-6
+        step = np.clip(np.linalg.solve(H, grad[:, :, None])[:, :, 0], -1.5, 1.5)
+        eta += step
+        if float(np.max(np.abs(step))) < 1e-4:
+            break
+
+    logits_g = np.clip(eta @ Q_gc.T, -12.0, 12.0)
+    logits_g -= logits_g.max(axis=1, keepdims=True)
+    w_iag = pi_base[None, :, :] * np.exp(logits_g)[:, None, :]
+    p_iag = w_iag / np.maximum(w_iag.sum(axis=2, keepdims=True), 1e-15)
+
+    mass_2d_flat = mass_2d.ravel()
+    pi_cond = mass_o / np.maximum(mass_2d_flat[cell_2d], 1e-12)
+    P_2d = sp.csc_matrix((pi_cond.astype(np.float32), (np.arange(n_o, dtype=np.int32), cell_2d)), shape=(n_o, n_2d))
+    Pw_2d = sp.csc_matrix(((pi_cond * wo).astype(np.float32), (np.arange(n_o, dtype=np.int32), cell_2d)), shape=(n_o, n_2d))
+    mean_wo_2d = np.asarray(Pw_2d.sum(axis=0)).ravel().astype(np.float64)
 
     def _raw_analytical_z(M_sp: sp.csc_matrix) -> np.ndarray:
-        M_eff = (W_open_diag @ M_sp).tocsc()
-        M_sq = M_eff.copy()
+        M_sq = M_sp.copy()
         M_sq.data = M_sq.data ** 2
-        OM = X_csr @ M_eff
+        OM = X_ow @ M_sp
         O = np.asarray(OM.toarray() if sp.issparse(OM) else OM, dtype=np.float64)
-        E_gl4 = np.asarray(B_leaf_gl4.T @ M_eff, dtype=np.float64)
-        E2_gl4 = np.asarray(B_leaf_gl4.T @ M_sq, dtype=np.float64)
-        # Per-cell expected mean & second moment per fragment
-        mu1 = alpha_gl4 @ E_gl4    # (n_cells, n_motifs)
-        mu2 = alpha_gl4 @ E2_gl4   # (n_cells, n_motifs)
-        E = n_frag[:, None] * mu1
-        V = np.maximum(n_frag[:, None] * np.maximum(mu2 - mu1 * mu1, 0.0), 1e-12)
-        Z = np.where(n_frag[:, None] >= 2.0, (O - E) / np.sqrt(V), 0.0)
-        return Z
+        mu_2d = np.asarray((P_2d.T @ M_sp).toarray() if sp.issparse(P_2d.T @ M_sp) else (P_2d.T @ M_sp), dtype=np.float64)
+        wm1_2d = np.asarray((Pw_2d.T @ M_sp).toarray() if sp.issparse(Pw_2d.T @ M_sp) else (Pw_2d.T @ M_sp), dtype=np.float64)
+        wm2_2d = np.asarray((Pw_2d.T @ M_sq).toarray() if sp.issparse(Pw_2d.T @ M_sq) else (Pw_2d.T @ M_sq), dtype=np.float64)
+        mu_agm = mu_2d.reshape(n_a, n_g, -1)
+        wm1_agm = wm1_2d.reshape(n_a, n_g, -1)
+        wm2_agm = wm2_2d.reshape(n_a, n_g, -1)
+        mw_ag = mean_wo_2d.reshape(n_a, n_g)
 
-    Z_raw = _raw_analytical_z(A)
+        mu_iam = np.einsum("nag,agm->nam", p_iag, mu_agm)
+        wm1_iam = np.einsum("nag,agm->nam", p_iag, wm1_agm)
+        wm2_iam = np.einsum("nag,agm->nam", p_iag, wm2_agm)
+        mw_ia = np.einsum("nag,ag->na", p_iag, mw_ag)
 
-    # Calibrate per-cell mean & dispersion strictly on dinucleotide-shuffled decoy motifs!
+        var_iam = np.maximum(wm2_iam - 2.0 * mu_iam * wm1_iam + (mu_iam * mu_iam) * mw_ia[:, :, None], 0.0)
+        E = np.einsum("na,nam->nm", N_ia, mu_iam)
+        V = np.maximum(np.einsum("na,nam->nm", N_ia, var_iam), 1e-12)
+        return np.where(n_tot_w[:, None] >= 2.0, (O - E) / np.sqrt(V), 0.0)
+
+    Z_raw = _raw_analytical_z(A_o)
+
+    z_dec_parts = []
     if leaf_decoy_affinity is not None:
-        A_dec = sp.csc_matrix(leaf_decoy_affinity, dtype=np.float32)
-        Z_dec = _raw_analytical_z(A_dec)
-    else:
-        # Independent GC-stratified row-permuted decoys (each decoy uses an independent permutation!)
+        A_dec = sp.csc_matrix(leaf_decoy_affinity, dtype=np.float32)[nz_w, :].tocsc()
+        if A_dec.shape[1] > 0:
+            z_dec_parts.append(_raw_analytical_z(A_dec))
+    n_have = sum(z.shape[1] for z in z_dec_parts)
+    if n_have < 16 and n_motifs > 0:
         rng = np.random.default_rng(seed + 8881)
-        gc_bins = np.digitize(dataset.leaf_gc, np.linspace(0.0, 1.0, 21))
-        bin_indices = [np.flatnonzero(gc_bins == b) for b in np.unique(gc_bins)]
-        n_rep = max(1, int(np.ceil(16.0 / max(n_motifs, 1))))
-        z_dec_list = []
+        c2d_indices = [np.flatnonzero(cell_2d == s) for s in range(n_2d)]
+        n_rep = max(1, int(np.ceil(float(16 - n_have) / float(n_motifs))))
         for _ in range(n_rep):
-            perm = np.arange(n_leaves, dtype=np.int32)
-            for idx_b in bin_indices:
-                if idx_b.size > 1:
-                    perm[idx_b] = rng.permutation(idx_b)
-            z_dec_list.append(_raw_analytical_z(A[perm, :].tocsc()))
-        Z_dec = np.hstack(z_dec_list)
+            perm = np.arange(n_o, dtype=np.int32)
+            for idx_s in c2d_indices:
+                if idx_s.size > 1:
+                    perm[idx_s] = rng.permutation(idx_s)
+            z_dec_parts.append(_raw_analytical_z(A_o[perm, :].tocsc()))
 
-    if Z_dec.shape[1] >= 8:
-        dec_med = np.median(Z_dec, axis=1)
-        dec_mad = np.median(np.abs(Z_dec - dec_med[:, None]), axis=1) * 1.4826
-        # Shrink decoy shift toward 0 and decoy scale toward max(1.0, dec_mad)
-        kappa_i = np.maximum(1.0, dec_mad)
-        Z_cal = (Z_raw - dec_med[:, None]) / kappa_i[:, None]
+    if z_dec_parts:
+        Z_dec = np.hstack(z_dec_parts)
+        dec_mean = np.mean(Z_dec, axis=1)
+        dec_sd = np.std(Z_dec, axis=1)
+        dec_mad = np.median(np.abs(Z_dec - np.median(Z_dec, axis=1, keepdims=True)), axis=1) * 1.4826
+        kappa_i = np.maximum(1.0, np.minimum(dec_sd, np.maximum(dec_mad, 1.0)))
+        Z_cal = (Z_raw - dec_mean[:, None]) / kappa_i[:, None]
     else:
         Z_cal = Z_raw
 
