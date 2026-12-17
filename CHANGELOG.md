@@ -1,0 +1,81 @@
+# Changelog
+
+All notable changes to INTAGLIO (`intaglio-atac`).
+
+## v0.4.0 — 2026-12-17
+
+Exact nulls, sharper localization and Tn5 parity.
+
+### Tn5 parity and decoy-calibrated footprinting
+
+- Default `k_core` candidates move from `(6, 8)` to odd, centered `(7, 9)`, matching the 9-bp Tn5 homodimer and the dinucleotide mask with no gap or overlap.
+- Held-out chr22 log-likelihood per cut on PBMC 10k rises from 1.0776 (k = 8) to 1.1746 (k = 9), +0.0970 nats per cut (`alpha_k` 1.30 → 0.70).
+- `intaglio_footprint_sites_chrom` computes the exact paired-end Campbell variance `V_frag`, and `p_bind` is calibrated against openness-stratified column-shuffled decoy motifs (`use_decoy_null=True`, up to 10 strata; falls back to `N(0, 1 + bw^2)` below 50 decoys).
+- On PBMC 10k chr19–22 across 19 ENCODE3 immune TFs (7.2 s with decoys), standalone `p_bind` AUROC rises from 0.4958 to 0.5383 (+4.25 pp; 0.5269 → 0.5470 at `total_cuts >= 50`), and the `acc + PWM + p_bind` rank-sum from 0.6116 to 0.6354.
+- Unweighted `acc + PWM` alone remains 0.6473 (14/19 TFs lower when `p_bind` is added at equal weight on sparse scATAC).
+- On the 5-TF held-out decoy check (CTCF, SPI1, RUNX3, IRF4, ELF1; chr19–22), decoy `p_bind ≥ 0.5` stays ≤ 0.9% across all 7 openness quantiles (max 0.87%, 0.0% in the top 1% most-open sites).
+
+### Narrowest-over-threshold element calling
+
+- `call_accessible_elements()` orders candidates by width ascending, merges strictly adjacent homogeneous intervals with the exact Poisson–Binomial split identity (never bridging background gaps), uses a 10-kb non-outlier background, and rescans residuals with Pass-1 bins masked.
+- On PBMC 10k, coverage falls from 30.82% of hg38 (140,160 calls, median 2,560 bp, 71.1% of covered bases in ≥ 10 kb regions) to 12.21% unique coverage (12.24% summed; 451,538 calls, median 512 bp, 1.0% in ≥ 10 kb regions; 14.4 s).
+- Against 10x Cell Ranger ARC peaks (3.94% of hg38), base-pair precision rises from 0.122 to 0.262 (2.15×) and F1 from 0.217 to 0.397 (1.83×); recall moves from 0.957 to 0.812.
+- Keeps 0/5 false calls across uniform Poisson nulls (λ = 0.5..100), recovers 3/3 exact 512-bp enhancers inside 15 kb, and 10/10 exact 768-bp peaks.
+- PBMC 3k coverage falls from 11.26% to 3.19% (≥ 10 kb share 58.6% → 0.4%).
+- `_pooled_permutation_qvalues()` adds a Westfall–Young global-null top-hit floor `(1 + sum_m 1[max_m >= s_o[0]]) / (M + 1)` whenever `1 / (M + 1) <= alpha`.
+
+### Enhancer–gene linking
+
+- `link_enhancers_to_genes()` projects out an orthonormal basis spanning `[1, cell_scale_gc]` (plus an optional `embedding` for within-state linking) and uses the exact sparse heteroskedastic Poisson sandwich variance `V_hat = (r_g_perp^2)^T X_e`.
+- `p_link` becomes a conservative (`pi_0 = 1`), monotone, distance-stratified empirical local FDR `1 - f_0(z) / f_d(z)`; `to_nomos_prior` defaults to `min_p_link = 0.50`.
+- On whole PBMC 3k (12,561 expressed genes), links at q ≤ 0.05 rise from 4 (3 genes) to 27 (18 genes, including `CD8A`/`CD8B`, `IL7R`, `NKG7`, `BCL11B`, `JUN`, `CD79A`, `RUNX3`, `IRAK3`, `RGCC`, `PRDM2`, `NDFIP1`); within-state `embedding` conditioning gives 8 links in 5 genes.
+- Realized FDR is 0.0433 at 1.000 recall over 30 planted-link seeds and 0.0518 at 1.000 recall over 20 6-lineage seeds (`[0, 0, 0, 1, 0]` across 5 cell-permuted PBMC 3k nulls).
+
+### Saturation null, effective sample size and streaming
+
+- A rank ≤ 4 Fisher-Rao-weighted residual basis (Sinkhorn on a 64 × 64 log-quantile grid, O(1) in N and P, saved for zero-drift `transform()`) models `E[min(Poisson(d_i r_j), c)] - n_i pi_j` when heavy-tailed rates approach `repeat_cap`.
+- Spurious heavy-tailed noise dimensions fall from 12/66 (σ = 1.5) and 48/66 (σ = 2.0) to 0/66 and 0/66 (0/198 across σ = 1.0, 1.5, 2.0).
+- Real-atlas purity is preserved: PBMC 10k 0.8890 vs 0.8891 (rare 0.3598 vs 0.3619, save/load drift 7e-09); 10× stress 0.8543 (rare 0.3213, mixing 1.076); Mouse Brain E18 K\* = 34 vs 35, 0.8408 (rare 0.7014); PBMC 3k 0.8866; held-out Adult Human Brain 3k 0.6873.
+- `_tw_rel` uses effective sample size `N_eff = 1 / sum(omega_i^2)`; a zero-cost Lanczos shift `sigma_s = max(0, -lambda_min)` stabilizes indefinite hollow subspace iteration; `CompactChromatinStore.from_row_chunks()` removes full-matrix `sp.vstack` materialization in `embedding.py`.
+
+## v0.3.0 — 2026-12-17
+
+Production scale and canonical statistics.
+
+### Storage and kernels
+
+- Lossless disk-backed `CompactChromatinStore` (5.0 B/nnz for `uint8` + `int32` CSR+CSC) picks the smallest lossless count dtype (`uint8` ≤ 255, `uint16` ≤ 65535, else `float32`; never clipping or rounding), with a C++20 CSR→CSC transpose (3.02 s on 100M nonzeros) and memory-mapped chunk streaming.
+- Two-phase CSR+CSC hollow SpMM (`intaglio_hollow_spmm_csr_csc`) removes `omp atomic` contention, lifts the 16-thread ceiling, caches `int32` indices once, and sizes GPU residency from `torch.cuda.mem_get_info()`.
+
+### Memory and runtime
+
+- `compute_motif_deviations`: chunked 2D BLAS runs 500,000 cells × 800 motifs in 116.9 s at 9.89 GB peak RSS (vs 150–350 GB OOM in v0.2.0).
+- `compute_gene_activity` and ATAC-only linking: one sparse multiply `X @ M_tss` runs 100,000 cells × 20,000 genes in 0.53 s (vs multi-hour column slicing and 80–240 GB dense OOM).
+- `compute_same_state_log_bf_knn`: batched exact GPU top-k with CUDA, `PyNNDescent` on CPU above 20,000 cells (replacing O(N²) brute force).
+- `footprint_tfs`: a shared per-chromosome Tn5 bias track scores 200 JASPAR motifs (733,166 sites) on chr22 in 5.96 s, with optional per-motif `.tsv.gz` export.
+
+### Completeness and portability
+
+- Parallel multi-sample `ingest_samples()` with `sample#barcode` prefixes, `from_anndata()` (`.h5ad`, SnapATAC2, Muon), `from_bam()` (single-cell `CB` tag or bulk paired-end), sparse `compute_gene_activity()`, one-sample `call_accessible_elements()` (0 false calls on uniform Poisson nulls), and two-condition `differential_footprinting()`.
+- Opt-in `(batch × GC_bin)` centering in `fit_embedding(..., batch_labels=...)`, with zero-drift `transform()` and `save()`/`load()` parity.
+- Chromosome naming support for UCSC, Ensembl, NCBI, *Drosophila*, *C. elegans* and plant genomes; >256-scaffold pooled shards; `int64` coordinates; an OpenMP-free macOS fallback; and the aligned `Intaglio()` quick-start API.
+
+### Statistics
+
+- Conservative 0.01-bit DP PWM thresholds under empirical genome GC (`pvalue = 1e-4` for footprinting, `motif_pvalue = 5e-4` for motif deviations) remove AT-vs-GC motif density distortion, putting 10/13 TFs ahead of chromVAR-style scoring with 1 tie (mean AUROC 0.880–0.882 vs 0.839; `TCF4` 0.942, `SPI1` 0.970, `RUNX3` 0.846).
+- `tw_rel(N, P)`-tied solver tolerances and an uncapped self-stopping rank (`max_rank = None`; PBMC 10k K\* = 32, 0.889 15-NN purity).
+- α-derived permutation mirrors (`n_mirrors = max(20, ceil(1 / alpha) - 1)`) and uncapped broad-domain DA (`max_width_bp = None`, detecting >65 kb domains).
+- Leave-one-chromosome-out cross-fitted, distance-weighted BH linking with continuous `p_link = 1 - qvalue`.
+- All-chromosome cross-validated Gamma–Poisson EB shrinkage for k-mer and dinucleotide Tn5 bias tables, plus palindromic cut-shift detection.
+
+## v0.2.0 — 2026-12-16
+
+- 8-stratum cubic-GC peak-free motif deviations move +4.66 pp ahead of chromVAR-style scoring (0.885 vs 0.839 across 13 PBMC TFs; `GATA3` 0.432 → 0.802, `TCF4` 0.705 → 0.928).
+- A 2D hollow edge removes large-N noise skew (0/444 spurious dimensions across N = 200..20k).
+- Enhancer–gene linking null floor fixed (1% → 75% planted recall at nominal 0.05 FDR, 0/129 nulls), plus uniform-noise periodicity.
+- Precompiled Linux/macOS wheels with a bit-exact compiler-free Python fallback; plates re-rendered with MERIDIAN.
+
+## v0.1.0 — 2026-12-16
+
+- First release: zero-tuning peak-free scATAC accessibility and TF footprinting (C++20/OpenMP, optional CUDA).
+- 10× depth mixing 1.07 vs SnapATAC2 0.14–0.20; recovers 36% of rare pDC and plasma-cell enhancers missed by bulk MACS3 at 0 shuffled false positives; ENCODE3 ChIP-seq footprinting 0.696; streams 1M cells (566M nonzeros) in 199 s at 2.40 GB VRAM.
