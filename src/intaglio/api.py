@@ -341,9 +341,10 @@ class Intaglio:
         rna_gene_names: Optional[Sequence[str]] = None,
         rna_barcodes: Optional[Sequence[str]] = None,
         elements_df: Optional[pd.DataFrame] = None,
+        embedding: Optional[object] = None,
         alpha: float = 0.05,
     ) -> pd.DataFrame:
-        """Unsmoothed cross-modal cis-regulatory enhancer-to-gene linking."""
+        """Unsmoothed cross-modal cis-regulatory enhancer-to-gene linking (pass embedding=self.embedding_model for within-state FWL conditioning)."""
         if self.dataset is None:
             raise RuntimeError("Load or ingest a dataset first.")
         return link_enhancers_to_genes(
@@ -353,6 +354,7 @@ class Intaglio:
             rna_gene_names=rna_gene_names,
             rna_barcodes=rna_barcodes,
             elements_df=elements_df,
+            embedding=embedding,
             alpha=alpha,
             seed=self.seed,
         )

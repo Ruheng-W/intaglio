@@ -45,6 +45,7 @@ def _run_rw_scan_1d(
     max_w_bins: int,
     screen_thresh: float = 0.0,
     max_out: Optional[int] = None,
+    minimal_first: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run Rivera-Walther sparse continuous interval scan with Dumbgen-Spokoiny scale calibration.
 
@@ -80,6 +81,7 @@ def _run_rw_scan_1d(
             ctypes.c_int32(max_w_bins),
             ctypes.c_double(screen_thresh),
             ctypes.c_int32(cap_out),
+            ctypes.c_int32(1 if minimal_first else 0),
             out_s.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             out_e.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             out_t.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
@@ -111,7 +113,10 @@ def _run_rw_scan_1d(
         nw = int(np.floor(w * 1.25 + 0.5))
         w = max(w + 1, nw)
 
-    cands.sort(key=lambda x: (-abs(x[2]), x[0], x[1]))
+    if minimal_first:
+        cands.sort(key=lambda x: (x[1] - x[0], -abs(x[2]), x[0]))
+    else:
+        cands.sort(key=lambda x: (-abs(x[2]), x[0], x[1]))
     kept = []
     for s, e, t_ms, gz in cands:
         if len(kept) >= cap_out:
@@ -136,10 +141,14 @@ def _pooled_permutation_qvalues(
     obs_abs_scores: np.ndarray,
     null_abs_scores: np.ndarray,
     n_mirrors: int,
+    null_max_scores: Optional[np.ndarray] = None,
+    alpha: float = 0.05,
 ) -> np.ndarray:
-    """Pooled label-permutation q-values with +1 finite-sample pseudo-count:
+    """Pooled label-permutation q-values with +1 finite-sample pseudo-count and Westfall-Young top-hit guard:
       FDP_hat(t) = (1 + sum_{m=1}^M #{null_m >= t}) / (M * max(1, #{obs >= t})).
-    Controls permutation-calibrated FDR with finite-sample +1 numerator.
+    When `null_max_scores` is supplied and `M` has sufficient resolution (`1 / (M + 1) <= alpha`),
+    floors `q` by the exact global-null Westfall-Young p-value `(1 + sum_m 1[max_m >= s_o[0]]) / (M + 1)`
+    so `R = 2, V = 1` at `M = 20` cannot falsely reject the global null.
     """
     n_obs = obs_abs_scores.size
     if n_obs == 0:
@@ -153,6 +162,9 @@ def _pooled_permutation_qvalues(
     ranks = np.arange(1, n_obs + 1, dtype=np.float64)
     fdp = (1.0 + v_sum) / (float(M) * ranks)
     q_sorted = np.minimum(1.0, np.minimum.accumulate(fdp[::-1])[::-1])
+    if null_max_scores is not None and null_max_scores.size == M and (1.0 / float(M + 1)) <= float(alpha):
+        p_wy_top = (1.0 + float(np.sum(null_max_scores >= s_o[0]))) / float(M + 1)
+        q_sorted = np.maximum(q_sorted, min(1.0, p_wy_top))
     q_out = np.empty(n_obs, dtype=np.float64)
     q_out[ord_o] = q_sorted
     return q_out
@@ -584,6 +596,7 @@ def differential_accessibility(
 
     rng = np.random.default_rng(seed + 4242)
     null_scores_all = []
+    null_max_list = []
     actual_mirrors = 0
 
     if design == "paired_donor":
@@ -625,12 +638,17 @@ def differential_accessibility(
         m_recs = _run_one_contrast(m_spec)
         actual_mirrors += 1
         if m_recs:
-            null_scores_all.extend([abs(r[7]) for r in m_recs])
+            ms_abs = [abs(r[7]) for r in m_recs]
+            null_scores_all.extend(ms_abs)
+            null_max_list.append(max(ms_abs))
+        else:
+            null_max_list.append(0.0)
 
     df = pd.DataFrame(obs_recs, columns=cols_out[:9])
     obs_abs = np.abs(df["score"].values.astype(np.float64))
     null_abs = np.asarray(null_scores_all, dtype=np.float64)
-    qvals = _pooled_permutation_qvalues(obs_abs, null_abs, n_mirrors=max(actual_mirrors, 1))
+    null_max_arr = np.asarray(null_max_list, dtype=np.float64)
+    qvals = _pooled_permutation_qvalues(obs_abs, null_abs, n_mirrors=max(actual_mirrors, 1), null_max_scores=null_max_arr, alpha=alpha)
     df["qvalue"] = qvals
     df["significant"] = df["qvalue"] <= alpha
     df = df.sort_values(
@@ -705,15 +723,17 @@ def call_accessible_elements(
         gb_rel = (gb - g_min).astype(np.int32)
         n_grid = int(gb_rel.max()) + 1
         g_obs = np.bincount(gb_rel, weights=c_cnt, minlength=n_grid)
-        # Local 10-kb background over non-outlier bins (substituting lam_global on masked peak bins only!)
+        # Local 10-kb background strictly over non-outlier bins (never diluting with closed-chromatin lam_global!)
         win_bg = min(n_grid, max(1, int(round(10_000.0 / base_step))))
         ker = np.ones(win_bg, dtype=np.float64)
-        g_bg_only = np.where(g_obs <= hi_cut_final, g_obs, lam_global)
-        g_loc = np.convolve(g_bg_only, ker, mode="same") / np.maximum(np.convolve(np.ones(n_grid), ker, mode="same"), 1.0)
-        # Also include local chromosome mean (protects against whole-chromosome copy-number/aneuploidy!)
         chr_bg_m = g_obs <= hi_cut_final
+        bg_ind = chr_bg_m.astype(np.float64)
+        bg_num = np.convolve(g_obs * bg_ind, ker, mode="same")
+        bg_den = np.convolve(bg_ind, ker, mode="same")
         lam_chr = float(g_obs[chr_bg_m].mean()) if np.any(chr_bg_m) else lam_global
-        g_exp = np.maximum(np.maximum(lam_global, lam_chr), g_loc)
+        lam_base = max(lam_global, lam_chr)
+        g_loc = np.where(bg_den >= 1.0, bg_num / np.maximum(bg_den, 1.0), lam_base)
+        g_exp = np.maximum(lam_base, g_loc)
 
         # Exact 1-sample Poisson GLR limit: Bin(k, k + C*mu; 1/(1+C)) -> Pois(k; mu) as C -> inf (C=1000)
         C_pois = 1000.0
@@ -723,23 +743,104 @@ def call_accessible_elements(
         pref_EA = pref_AB / (1.0 + C_pois)
         pref_EAB = pref_AB
 
-        max_w_bins_c = min(n_grid, max(min_w_bins, int(25_000 if max_width_bp is None else max_width_bp) // base_step))
-        s_b, e_b, t_ms, glr_z = _run_rw_scan_1d(
+        # Pass 1: Minimal-Significant-Interval (NOT) width-ascending scan (uncapped when max_width_bp=None)
+        max_w_bins_c = n_grid if max_width_bp is None else min(n_grid, max(min_w_bins, int(max_width_bp) // base_step))
+        s_b1, e_b1, t_ms1, glr_z1 = _run_rw_scan_1d(
             pref_A, pref_AB, pref_EA, pref_EAB,
             step_bp=float(base_step), L_eff_bp=L_eff_bp,
             min_w_bins=min_w_bins, max_w_bins=max_w_bins_c,
-            screen_thresh=0.0, max_out=None,
+            screen_thresh=0.0, max_out=None, minimal_first=True,
         )
-        for sb, eb, tv, gz in zip(s_b, e_b, t_ms, glr_z):
+        claimed = np.zeros(n_grid, dtype=bool)
+        p1_ivs = []
+        for sb, eb, tv, gz in zip(s_b1, e_b1, t_ms1, glr_z1):
             if gz <= 0.0 or tv <= 0.0:
                 continue
-            st_bp = int((int(sb) + g_min) * base_step)
-            en_bp = int((int(eb) + g_min) * base_step)
-            w_bp = max(base_step, en_bp - st_bp)
-            obs_i = float(pref_A[eb] - pref_A[sb])
-            exp_i = float(pref_exp[eb] - pref_exp[sb])
-            fe = obs_i / max(exp_i, 1e-6)
-            recs.append((cname, st_bp, en_bp, w_bp, obs_i, exp_i, fe, float(tv), float(gz)))
+            sbi, ebi = int(sb), int(eb)
+            claimed[sbi:ebi] = True
+            p1_ivs.append([sbi, ebi])
+
+        # Exact Pythagorean Poisson-Binomial homogeneity merge of strictly adjacent Pass-1 intervals:
+        # 2*GLR_Pois(I) + 2*GLR_Pois(J) = 2*GLR_Pois(I u J) + 2*GLR_Bin(k_I, k_I+k_J; mu_I/(mu_I+mu_J)).
+        # Merge adjacent (e_I == s_J) when |z_split| <= Dumbgen-Spokoiny penalty (never bridges dead gaps!).
+        p1_ivs.sort(key=lambda x: x[0])
+        merged_p1 = []
+        if p1_ivs:
+            import math as _math
+            _e_L = _math.e * L_eff_bp
+            _log = _math.log
+            _sqrt = _math.sqrt
+            for sbi, ebi in p1_ivs:
+                if merged_p1 and merged_p1[-1][1] == sbi:
+                    ps, pe = merged_p1[-1]
+                    k_i = float(pref_A[pe] - pref_A[ps])
+                    mu_i = float(pref_exp[pe] - pref_exp[ps])
+                    k_j = float(pref_A[ebi] - pref_A[sbi])
+                    mu_j = float(pref_exp[ebi] - pref_exp[sbi])
+                    m_ij = k_i + k_j
+                    mu_ij = mu_i + mu_j
+                    w_ij_bp = float((ebi - ps) * base_step)
+                    pen2 = 2.0 * _log(max(_math.e, _e_L / w_ij_bp))
+                    if m_ij > 0.0 and mu_ij > 1e-12:
+                        p0 = min(max(mu_i / mu_ij, 1e-12), 1.0 - 1e-12)
+                        ph = k_i / m_ij
+                        glr = (k_i * _log(ph / p0) if k_i > 0.0 else 0.0) + (k_j * _log((1.0 - ph) / (1.0 - p0)) if k_j > 0.0 else 0.0)
+                        two_glr = 2.0 * glr if glr > 0.0 else 0.0
+                    else:
+                        two_glr = 0.0
+                    if two_glr <= pen2:
+                        merged_p1[-1][1] = ebi
+                        continue
+                merged_p1.append([sbi, ebi])
+
+            mp_arr = np.asarray(merged_p1, dtype=np.int64)
+            sb_a = mp_arr[:, 0]
+            eb_a = mp_arr[:, 1]
+            obs_a = pref_A[eb_a] - pref_A[sb_a]
+            exp_a = pref_exp[eb_a] - pref_exp[sb_a]
+            m_a = obs_a + C_pois * exp_a
+            gz_a = _signed_binom_glr_vec(obs_a, m_a, np.full_like(m_a, 1.0 / (1.0 + C_pois)))
+            w_a = np.maximum(base_step, (eb_a - sb_a) * base_step)
+            pen_a = np.sqrt(2.0 * np.log(np.maximum(np.e, np.e * L_eff_bp / w_a.astype(np.float64))))
+            tv_a = gz_a - pen_a
+            keep_m = (gz_a > 0.0) & (tv_a > 0.0)
+            if np.any(keep_m):
+                st_a = (sb_a[keep_m] + g_min) * base_step
+                en_a = (eb_a[keep_m] + g_min) * base_step
+                w_k = w_a[keep_m]
+                obs_k = obs_a[keep_m]
+                exp_k = exp_a[keep_m]
+                fe_k = obs_k / np.maximum(exp_k, 1e-6)
+                tv_k = tv_a[keep_m]
+                gz_k = gz_a[keep_m]
+                for idx_k in range(st_a.size):
+                    recs.append((cname, int(st_a[idx_k]), int(en_a[idx_k]), int(w_k[idx_k]), float(obs_k[idx_k]), float(exp_k[idx_k]), float(fe_k[idx_k]), float(tv_k[idx_k]), float(gz_k[idx_k])))
+
+        # Pass 2: Residual rescan with Pass-1 bins masked from both obs and exp (recovers broad domains without merging isolated enhancers)
+        if np.any(claimed) and not np.all(claimed):
+            g_obs_r = np.where(claimed, 0.0, g_obs)
+            g_exp_r = np.where(claimed, 0.0, g_exp)
+            pA_r = np.concatenate([[0.0], np.cumsum(g_obs_r)])
+            pE_r = np.concatenate([[0.0], np.cumsum(g_exp_r)])
+            pAB_r = pA_r + C_pois * pE_r
+            pEA_r = pAB_r / (1.0 + C_pois)
+            s_b2, e_b2, t_ms2, glr_z2 = _run_rw_scan_1d(
+                pA_r, pAB_r, pEA_r, pAB_r,
+                step_bp=float(base_step), L_eff_bp=L_eff_bp,
+                min_w_bins=min_w_bins, max_w_bins=max_w_bins_c,
+                screen_thresh=0.0, max_out=None, minimal_first=True,
+            )
+            for sb, eb, tv, gz in zip(s_b2, e_b2, t_ms2, glr_z2):
+                if gz <= 0.0 or tv <= 0.0:
+                    continue
+                sbi, ebi = int(sb), int(eb)
+                st_bp = int((sbi + g_min) * base_step)
+                en_bp = int((ebi + g_min) * base_step)
+                w_bp = max(base_step, en_bp - st_bp)
+                obs_i = float(pA_r[ebi] - pA_r[sbi])
+                exp_i = float(pE_r[ebi] - pE_r[sbi])
+                fe = obs_i / max(exp_i, 1e-6)
+                recs.append((cname, st_bp, en_bp, w_bp, obs_i, exp_i, fe, float(tv), float(gz)))
 
     if not recs:
         return pd.DataFrame(columns=cols_out)

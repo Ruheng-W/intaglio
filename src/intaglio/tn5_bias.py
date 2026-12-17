@@ -93,8 +93,8 @@ class Tn5BiasModel:
         exp_d = bd * rate_d
         alpha_d = self.eb_dinuc_pseudo
         log_dinuc = np.log((od + alpha_d) / (exp_d + alpha_d))
-        c_lo = 10 - half_k
-        c_hi = 10 + half_k
+        c_lo = max(0, 10 - half_k)
+        c_hi = min(20, 10 + (self.k_core - half_k) - 1)
         log_dinuc[c_lo:c_hi, :] = 0.0
         wd = bd / (bd.sum(axis=1, keepdims=True) + 1e-12)
         log_dinuc -= np.sum(wd * log_dinuc, axis=1, keepdims=True)
@@ -322,7 +322,7 @@ def _detect_tn5_cut_shifts(
 def fit_tn5_bias_model(
     dataset: ChromatinDataset,
     fasta_path: Optional[str | Path] = None,
-    k_candidates: Tuple[int, ...] = (6, 8),
+    k_candidates: Tuple[int, ...] = (7, 9),
     max_frags_per_chrom: int = 5_000_000,
 ) -> Tn5BiasModel:
     """Fit leave-one-chromosome-out Tn5 bias with all-chrom CV & continuous Gamma-Poisson EB shrinkage."""
@@ -390,24 +390,27 @@ def fit_tn5_bias_model(
     od_tot = sum(obs_d_chr.values())
     bd_tot = sum(bg_d_chr.values())
 
-    def marginalize_8_to_6(arr8: np.ndarray) -> np.ndarray:
-        return arr8.reshape(4, 4096, 4).sum(axis=(0, 2))
+    def marginalize_k(arr: np.ndarray, k_hi: int, k_lo: int) -> np.ndarray:
+        pad = (k_hi - k_lo) // 2
+        return arr.reshape(1 << (2 * pad), 1 << (2 * k_lo), 1 << (2 * pad)).sum(axis=(0, 2))
 
-    # All-chromosome LOCO CV with continuous Gamma-Poisson EB shrinkage (zero 5-pt alpha grid!)
+    # All-chromosome LOCO CV with continuous Gamma-Poisson EB shrinkage (supports odd & even same-parity k)
     best_ll = -1e30
     best_k = k_max
     best_alpha = 10.0
     idx_max = np.arange(1 << (2 * k_max), dtype=np.int32)
-    core6_of_8 = (idx_max >> 2) & 0xFFF if k_max == 8 else idx_max
 
-    for k_cand in k_candidates:
+    for k_cand in sorted(set(k_candidates)):
         if k_cand == k_max:
             ok_c_map, bk_c_map, ok_t, bk_t = obs_k_chr, bg_k_chr, ok_tot, bk_tot
-        elif k_cand == 6 and k_max == 8:
-            ok_c_map = {c: marginalize_8_to_6(obs_k_chr[c]) for c in chroms_fit}
-            bk_c_map = {c: marginalize_8_to_6(bg_k_chr[c]) for c in chroms_fit}
-            ok_t = marginalize_8_to_6(ok_tot)
-            bk_t = marginalize_8_to_6(bk_tot)
+            core_map = None
+        elif k_cand < k_max and (k_max - k_cand) % 2 == 0:
+            ok_c_map = {c: marginalize_k(obs_k_chr[c], k_max, k_cand) for c in chroms_fit}
+            bk_c_map = {c: marginalize_k(bg_k_chr[c], k_max, k_cand) for c in chroms_fit}
+            ok_t = marginalize_k(ok_tot, k_max, k_cand)
+            bk_t = marginalize_k(bk_tot, k_max, k_cand)
+            pad = (k_max - k_cand) // 2
+            core_map = (idx_max >> (2 * pad)) & ((1 << (2 * k_cand)) - 1)
         else:
             continue
 
@@ -422,7 +425,7 @@ def fit_tn5_bias_model(
                 ok_tr, bk_tr = ok_t, bk_t
             rate = (ok_tr.sum() + 1e-12) / (bk_tr.sum() + 1e-12)
             b_hat = (ok_tr + alpha_eb) / (bk_tr * rate + alpha_eb)
-            b_eval = b_hat[core6_of_8] if (k_cand == 6 and k_max == 8) else b_hat
+            b_eval = b_hat[core_map] if core_map is not None else b_hat
             ok_te = obs_k_chr[c]
             bk_te = bg_k_chr[c]
             denom = float(np.sum(bk_te * b_eval)) + 1e-12
@@ -434,16 +437,18 @@ def fit_tn5_bias_model(
             best_k = k_cand
             best_alpha = alpha_eb
 
-    if best_k == 6 and k_max == 8:
-        obs_k_chr = {c: marginalize_8_to_6(obs_k_chr[c]) for c in chroms_fit}
-        bg_k_chr = {c: marginalize_8_to_6(bg_k_chr[c]) for c in chroms_fit}
-        ok_tot = marginalize_8_to_6(ok_tot)
-        bk_tot = marginalize_8_to_6(bk_tot)
+    if best_k < k_max and (k_max - best_k) % 2 == 0:
+        obs_k_chr = {c: marginalize_k(obs_k_chr[c], k_max, best_k) for c in chroms_fit}
+        bg_k_chr = {c: marginalize_k(bg_k_chr[c], k_max, best_k) for c in chroms_fit}
+        ok_tot = marginalize_k(ok_tot, k_max, best_k)
+        bk_tot = marginalize_k(bk_tot, k_max, best_k)
 
-    # Continuous Gamma-Poisson EB shrinkage for flanking dinucleotides (replaces fixed alpha_d = 10.0!)
+    # Continuous Gamma-Poisson EB shrinkage for flanking dinucleotides (zero gap/overlap with k_core)
     hk = best_k // 2
+    d_lo = max(0, 10 - hk)
+    d_hi = min(20, 10 + (best_k - hk) - 1)
     flank_mask = np.ones(20, dtype=bool)
-    flank_mask[max(0, 10 - hk) : min(20, 10 + hk)] = False
+    flank_mask[d_lo:d_hi] = False
     rate_d_all = (od_tot.sum(axis=1, keepdims=True) + 1e-12) / (bd_tot.sum(axis=1, keepdims=True) + 1e-12)
     alpha_d_eb = _fit_gamma_poisson_eb_alpha(od_tot[flank_mask], (bd_tot * rate_d_all)[flank_mask])
 
@@ -457,7 +462,7 @@ def fit_tn5_bias_model(
             od_tr, bd_tr = od_tot, bd_tot
         rate_d = (od_tr.sum(axis=1, keepdims=True) + 1e-12) / (bd_tr.sum(axis=1, keepdims=True) + 1e-12)
         ld_tr = np.log((od_tr + alpha_d_eb) / (bd_tr * rate_d + alpha_d_eb))
-        ld_tr[max(0, 10 - hk) : min(20, 10 + hk), :] = 0.0
+        ld_tr[d_lo:d_hi, :] = 0.0
         ld_tr_by_c[c] = ld_tr
 
     def neg_dinuc_cv(dw: float) -> float:

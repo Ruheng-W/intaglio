@@ -196,14 +196,41 @@ def scan_motifs_in_regions(
     return results
 
 
+def _kde_1d_on_grid(vals: np.ndarray, grid: np.ndarray, bw: float) -> np.ndarray:
+    """Fast Gaussian-kernel binned KDE evaluated on a uniform grid."""
+    n_grid = grid.size
+    dx = grid[1] - grid[0]
+    lo_g, hi_g = grid[0], grid[-1]
+    in_g = vals[(vals >= lo_g - 0.5 * dx) & (vals <= hi_g + 0.5 * dx)]
+    if in_g.size == 0 or vals.size == 0:
+        return np.zeros(n_grid, dtype=np.float64)
+    hist, _ = np.histogram(in_g, bins=n_grid, range=(lo_g - 0.5 * dx, hi_g + 0.5 * dx), density=True)
+    hist *= float(in_g.size) / max(float(vals.size), 1.0)
+    rad = min(n_grid // 2 - 1, max(1, int(np.ceil(4.0 * bw / dx))))
+    kx = np.arange(-rad, rad + 1, dtype=np.float64) * dx
+    kern = np.exp(-0.5 * (kx / bw) ** 2)
+    kern /= kern.sum()
+    return np.convolve(hist, kern, mode="same")
+
+
 def _fit_empirical_null_binding_posterior(
     z_fp: np.ndarray,
     z_vspan: np.ndarray,
     z_acc: np.ndarray,
     pwm_norm: np.ndarray,
     is_closed_ctrl: np.ndarray,
+    decoy_scores: Optional[np.ndarray] = None,
+    decoy_acc: Optional[np.ndarray] = None,
+    site_acc: Optional[np.ndarray] = None,
+    use_vspan: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Continuous, monotone, NaN-safe, outlier-immune Empirical-Null lfdr occupancy posterior."""
+    """Continuous, monotone, NaN-safe, outlier-immune Empirical-Null lfdr occupancy posterior.
+
+    Combines the unified fragment-level conditional Poisson score `z_fp` (exact paired-end Campbell
+    variance) with `z_vspan` when active, and calibrates `f_0(S | q_acc)` against openness-stratified
+    column-shuffled decoy motifs (when >= 50 decoys are available) to cancel local NFR-summit inflation
+    while preserving 2D V-plot signal.
+    """
     from sklearn.isotonic import IsotonicRegression
 
     zf = np.asarray(z_fp, dtype=np.float64)
@@ -213,63 +240,103 @@ def _fit_empirical_null_binding_posterior(
         z0 = np.zeros(0, dtype=np.float64)
         return z0, z0
 
-    finite = np.isfinite(zf) & np.isfinite(zv)
+    finite = np.isfinite(zf) & (np.isfinite(zv) if use_vspan else True)
     if int(finite.sum()) < 5:
         z0 = np.zeros(n, dtype=np.float64)
         return z0, z0
 
-    has_vspan = float(np.std(zv[finite])) > 1e-6
     S_cal = np.zeros(n, dtype=np.float64)
-    if has_vspan:
+    if use_vspan and float(np.std(zv[finite])) > 1e-6:
         S_cal[finite] = (zf[finite] + zv[finite]) / np.sqrt(2.0)
     else:
         S_cal[finite] = zf[finite]
 
-    sf = S_cal[finite]
-    q25, q75 = np.percentile(sf, [25.0, 75.0])
-    iqr_sd = (q75 - q25) / 1.3489795
-    raw_sd = float(np.std(sf))
-    s_scale = min(raw_sd, iqr_sd) if iqr_sd > 1e-6 else raw_sd
-    s_scale = max(s_scale, 0.5)
-    bw = max(0.30, 1.06 * s_scale * (max(float(sf.size), 2.0) ** (-0.2)))
+    def _fit_one_stratum(sf: np.ndarray, df0: Optional[np.ndarray]) -> np.ndarray:
+        if sf.size < 5:
+            return np.zeros(sf.size, dtype=np.float64)
+        q25, q75 = np.percentile(sf, [25.0, 75.0])
+        iqr_sd = (q75 - q25) / 1.3489795
+        raw_sd = float(np.std(sf))
+        s_scale = min(raw_sd, iqr_sd) if iqr_sd > 1e-6 else raw_sd
+        s_scale = max(s_scale, 0.5)
+        bw = max(0.30, 1.06 * s_scale * (max(float(sf.size), 2.0) ** (-0.2)))
 
-    qlo, qhi = np.percentile(sf, [0.1, 99.9])
-    lo_g = min(float(qlo), -4.0) - 1.0
-    hi_g = max(float(qhi), 4.0) + 1.0
-    if hi_g - lo_g < 1e-3:
-        return np.zeros(n, dtype=np.float64), S_cal
+        qlo, qhi = np.percentile(sf, [0.1, 99.9])
+        lo_g = min(float(qlo), -4.0) - 1.0
+        hi_g = max(float(qhi), 4.0) + 1.0
+        if hi_g - lo_g < 1e-3:
+            return np.zeros(sf.size, dtype=np.float64)
 
-    n_grid = 512
-    grid = np.linspace(lo_g, hi_g, n_grid)
-    dx = grid[1] - grid[0]
-    in_g = sf[(sf >= lo_g - 0.5 * dx) & (sf <= hi_g + 0.5 * dx)]
-    hist, _ = np.histogram(in_g, bins=n_grid, range=(lo_g - 0.5 * dx, hi_g + 0.5 * dx), density=True)
-    hist *= float(in_g.size) / max(float(sf.size), 1.0)
-    rad = min(n_grid // 2 - 1, max(1, int(np.ceil(4.0 * bw / dx))))
-    kx = np.arange(-rad, rad + 1, dtype=np.float64) * dx
-    kern = np.exp(-0.5 * (kx / bw) ** 2)
-    kern /= kern.sum()
-    f_obs_grid = np.convolve(hist, kern, mode="same")
+        n_grid = 512
+        grid = np.linspace(lo_g, hi_g, n_grid)
+        f_obs_grid = _kde_1d_on_grid(sf, grid, bw)
+        emp_floor = 1.0 / (max(float(sf.size), 10.0) * bw * np.sqrt(2.0 * np.pi))
+        log_f_obs = np.log(np.maximum(f_obs_grid, emp_floor))
 
-    null_sd = np.sqrt(1.0 + bw * bw)
-    log_f_null = norm.logpdf(grid, scale=null_sd)
-    emp_floor = 1.0 / (max(float(sf.size), 10.0) * bw * np.sqrt(2.0 * np.pi))
-    log_f_obs = np.log(np.maximum(f_obs_grid, emp_floor))
-    neg_log_lfdr_grid = np.where(grid > 0.0, np.maximum(0.0, log_f_obs - log_f_null), 0.0)
-    neg_log_lfdr_grid = np.nan_to_num(neg_log_lfdr_grid, nan=0.0, posinf=50.0, neginf=0.0)
+        use_dec = (df0 is not None) and (df0.size >= 50)
+        if use_dec:
+            f_null_grid = _kde_1d_on_grid(df0, grid, bw)
+            d_med = float(np.median(df0))
+            d_mad = float(np.median(np.abs(df0 - d_med))) * 1.4826
+            null_mu = d_med
+            null_sd = np.sqrt(max(d_mad, 0.5) ** 2 + bw * bw)
+            dec_floor = 1.0 / (max(float(df0.size), 10.0) * bw * np.sqrt(2.0 * np.pi))
+            log_f_null = np.log(np.maximum(f_null_grid, np.minimum(dec_floor, np.exp(norm.logpdf(grid, loc=null_mu, scale=null_sd)))))
+        else:
+            null_mu = 0.0
+            null_sd = np.sqrt(1.0 + bw * bw)
+            log_f_null = norm.logpdf(grid, loc=0.0, scale=null_sd)
 
-    iso = IsotonicRegression(increasing=True, y_min=0.0, y_max=50.0, out_of_bounds="clip")
-    iso.fit(grid, neg_log_lfdr_grid, sample_weight=np.maximum(f_obs_grid, 1e-6))
+        neg_log_lfdr_grid = np.where(grid > null_mu, np.maximum(0.0, log_f_obs - log_f_null), 0.0)
+        neg_log_lfdr_grid = np.nan_to_num(neg_log_lfdr_grid, nan=0.0, posinf=50.0, neginf=0.0)
 
-    nl_f = iso.predict(np.clip(sf, lo_g, hi_g))
-    beyond = sf > hi_g
-    if np.any(beyond):
-        extra = np.maximum(0.0, (sf[beyond] ** 2 - hi_g ** 2) / (2.0 * null_sd * null_sd))
-        nl_f[beyond] = np.minimum(50.0, nl_f[beyond] + extra)
+        iso = IsotonicRegression(increasing=True, y_min=0.0, y_max=50.0, out_of_bounds="clip")
+        iso.fit(grid, neg_log_lfdr_grid, sample_weight=np.maximum(f_obs_grid, 1e-6))
+
+        nl_f = iso.predict(np.clip(sf, lo_g, hi_g))
+        beyond = sf > hi_g
+        if np.any(beyond):
+            extra = np.maximum(0.0, ((sf[beyond] - null_mu) ** 2 - (hi_g - null_mu) ** 2) / (2.0 * null_sd * null_sd))
+            nl_f[beyond] = np.minimum(50.0, nl_f[beyond] + extra)
+        return np.clip(np.where(sf > null_mu, -np.expm1(-np.clip(nl_f, 0.0, 36.0)), 0.0), 0.0, 1.0)
 
     p_bind = np.zeros(n, dtype=np.float64)
-    p_bind[finite] = np.where(sf > 0.0, -np.expm1(-np.clip(nl_f, 0.0, 36.0)), 0.0)
-    return np.clip(p_bind, 0.0, 1.0), S_cal
+    sf_all = S_cal[finite]
+
+    if decoy_scores is not None:
+        ds_arr = np.asarray(decoy_scores, dtype=np.float64)
+        ds_ok = np.isfinite(ds_arr)
+        ds_arr = ds_arr[ds_ok]
+        da_arr = np.asarray(decoy_acc, dtype=np.float64)[ds_ok] if decoy_acc is not None else None
+    else:
+        ds_arr = None
+        da_arr = None
+
+    if ds_arr is not None and ds_arr.size >= 50 and da_arr is not None and site_acc is not None:
+        sa_all = np.asarray(site_acc, dtype=np.float64)[finite]
+        n_strata = min(10, max(1, int(ds_arr.size // 200)))
+        if n_strata > 1:
+            edges = np.unique(np.quantile(da_arr, np.linspace(0.0, 1.0, n_strata + 1)))
+            if edges.size <= 2:
+                n_strata = 1
+        if n_strata == 1:
+            p_bind[finite] = _fit_one_stratum(sf_all, ds_arr)
+        else:
+            s_bin = np.clip(np.digitize(sa_all, edges[1:-1]), 0, edges.size - 2)
+            d_bin = np.clip(np.digitize(da_arr, edges[1:-1]), 0, edges.size - 2)
+            pb_f = np.zeros(sf_all.size, dtype=np.float64)
+            for b in range(edges.size - 1):
+                ms = (s_bin == b)
+                if not np.any(ms):
+                    continue
+                md = (d_bin == b)
+                df_b = ds_arr[md] if int(md.sum()) >= 50 else ds_arr
+                pb_f[ms] = _fit_one_stratum(sf_all[ms], df_b)
+            p_bind[finite] = pb_f
+    else:
+        p_bind[finite] = _fit_one_stratum(sf_all, ds_arr if (ds_arr is not None and ds_arr.size >= 50) else None)
+
+    return p_bind, S_cal
 
 
 def _dataset_empirical_gc(dataset: ChromatinDataset) -> float:
@@ -288,6 +355,8 @@ def footprint_tfs(
     alpha: float = 0.05,
     max_sites_per_motif_chrom: Optional[int] = None,
     calibrate_to_genome_gc: bool = True,
+    use_decoy_null: bool = True,
+    seed: int = 0,
     out_dir: Optional[str | Path] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Base-pair LOCO Tn5-deconvolved steric + 2D V-plot TF footprinting with shared per-chrom bias track.
@@ -321,8 +390,17 @@ def footprint_tfs(
         p = float(np.sum(h_short * np.maximum(0.0, lens_grid - 2.0 * hw)) / max(2.0 * R_nfr, 1.0))
         return float(np.clip(p, 0.01, 0.90))
 
-    steric_kernels = [_steric_kernel_for_motif(m, R_nfr, sigma_tn5=4.5) for m in motifs_use]
-    half_widths = [max(3, m.prob.shape[0] // 2) for m in motifs_use]
+    bg_gc = (0.5 * (1.0 - emp_gc), 0.5 * emp_gc, 0.5 * emp_gc, 0.5 * (1.0 - emp_gc)) if (calibrate_to_genome_gc and abs(emp_gc - 0.5) > 0.01) else (0.25, 0.25, 0.25, 0.25)
+    n_real_motifs = len(motifs_use)
+    if use_decoy_null and n_real_motifs > 0:
+        rng_dec = np.random.default_rng(int(seed) + 31337)
+        decoy_motifs = [_make_column_shuffled_decoy(m, rng_dec, bg_probs=bg_gc) for m in motifs_use]
+        motifs_scan = list(motifs_use) + decoy_motifs
+    else:
+        motifs_scan = list(motifs_use)
+
+    steric_kernels = [_steric_kernel_for_motif(m, R_nfr, sigma_tn5=4.5) for m in motifs_scan]
+    half_widths = [max(3, m.prob.shape[0] // 2) for m in motifs_scan]
 
     col_tot = np.asarray(dataset.X_leaf.sum(axis=0)).ravel().astype(np.float64)
     pos_c = col_tot[col_tot > 0]
@@ -359,8 +437,9 @@ def footprint_tfs(
         if cuts.size == 0:
             continue
 
-        flens = frags[:, 1] - frags[:, 0]
-        smask = (flens > 0) & (flens <= nfr_max)
+        flens_shifted = tR - tL
+        max_pair_len = max(nfr_max, 2 * R_nfr)
+        smask = (flens_shifted > 0) & (flens_shifted <= max_pair_len)
         if np.any(smask):
             s_tL = tL[smask]
             s_tR = tR[smask]
@@ -396,7 +475,7 @@ def footprint_tfs(
         b_track = tn5_model.score_chrom_track(seq_bytes, ms, me, holdout_chrom=cname)
 
         hits_map = scan_motifs_in_regions(
-            seq_bytes, r_starts, r_ends, motifs_use, max_sites_per_motif_chrom=max_sites_per_motif_chrom
+            seq_bytes, r_starts, r_ends, motifs_scan, max_sites_per_motif_chrom=max_sites_per_motif_chrom
         )
         if not hits_map:
             continue
@@ -438,6 +517,7 @@ def footprint_tfs(
                 k_st.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 ctypes.c_int32(centers.size),
                 ctypes.c_int32(R_nfr),
+                ctypes.c_int32(nfr_max),
                 out_U.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 out_V.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 out_T.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
@@ -452,7 +532,8 @@ def footprint_tfs(
             else:
                 in_open = np.zeros(centers.size, dtype=bool)
 
-            m_obj = motifs_use[m_idx]
+            m_obj = motifs_scan[m_idx]
+            is_internal_dec = (m_idx >= n_real_motifs)
             pwm_norm = (pwm_sc - m_obj.threshold) / max(m_obj.max_score - m_obj.threshold, 1e-6)
             p_sp0 = geom_span_prob(half_widths[m_idx])
 
@@ -462,6 +543,7 @@ def footprint_tfs(
                     "center": centers,
                     "motif_id": m_obj.motif_id,
                     "tf_name": m_obj.tf_name,
+                    "_is_decoy": np.full(centers.size, is_internal_dec, dtype=bool),
                     "pwm_score": pwm_sc.astype(np.float32),
                     "pwm_norm": pwm_norm.astype(np.float32),
                     "U_fp": out_U,
@@ -500,6 +582,7 @@ def footprint_tfs(
     else:
         inv_kappa0 = 0.0
 
+    is_dec_all = df["_is_decoy"].values
     for mid, idx in df.groupby("motif_id", sort=False).groups.items():
         idx = np.asarray(idx)
         sub = df.iloc[idx]
@@ -550,7 +633,38 @@ def footprint_tfs(
         z_fp[idx] = zf
         z_vspan[idx] = zv
         z_acc[idx] = za
-        pb_m, occ_m = _fit_empirical_null_binding_posterior(zf, zv, za, sub["pwm_norm"].values, is_ctrl)
+
+    # Fit openness-stratified decoy empirical-null binding posterior for each real motif
+    real_mask = ~is_dec_all
+    dec_tested = is_dec_all & (df["total_cuts"].values >= 5)
+    s_comb_all = (z_fp + z_vspan) / np.sqrt(2.0)
+    has_dec_pool = bool(np.any(dec_tested))
+    dec_t_pool = df.loc[dec_tested, "total_cuts"].values.astype(np.float64) if has_dec_pool else None
+
+    for m_i in range(n_real_motifs):
+        mid = motifs_use[m_i].motif_id
+        idx = np.flatnonzero(real_mask & (df["motif_id"].values == mid))
+        if idx.size == 0:
+            continue
+        sub = df.iloc[idx]
+        zv_m = z_vspan[idx]
+        zv_fin = zv_m[np.isfinite(zv_m)]
+        has_vspan_m = bool(zv_fin.size > 0 and float(np.std(zv_fin)) > 1e-6)
+        s_src = s_comb_all if has_vspan_m else z_fp
+        if use_decoy_null and has_dec_pool:
+            d_mid = motifs_scan[n_real_motifs + m_i].motif_id
+            dm = dec_tested & (df["motif_id"].values == d_mid)
+            if int(dm.sum()) >= 50:
+                dz_m, dt_m = s_src[dm], df.loc[dm, "total_cuts"].values.astype(np.float64)
+            else:
+                dz_m, dt_m = s_src[dec_tested], dec_t_pool
+        else:
+            dz_m, dt_m = None, None
+        pb_m, occ_m = _fit_empirical_null_binding_posterior(
+            z_fp[idx], zv_m, z_acc[idx], sub["pwm_norm"].values, sub["is_closed_ctrl"].values,
+            decoy_scores=dz_m, decoy_acc=dt_m, site_acc=sub["total_cuts"].values.astype(np.float64),
+            use_vspan=has_vspan_m,
+        )
         p_bind[idx] = pb_m
         occ_score[idx] = occ_m
 
@@ -559,6 +673,10 @@ def footprint_tfs(
     df["z_acc"] = z_acc.astype(np.float32)
     df["occupancy_score"] = occ_score.astype(np.float64)
     df["p_bind"] = p_bind.astype(np.float64)
+    if np.any(is_dec_all):
+        df = df.loc[real_mask].reset_index(drop=True)
+        z_fp = df["z_fp"].to_numpy(dtype=np.float64)
+    df = df.drop(columns=["_is_decoy"])
 
     tested = df["total_cuts"].values >= 5
     qvals = np.ones(len(df), dtype=np.float64)
@@ -621,11 +739,11 @@ def differential_footprinting(
 
     sites_a, _ = footprint_tfs(
         dataset, tn5_model, motifs, cell_mask=m_a, chroms=chroms, alpha=alpha,
-        calibrate_to_genome_gc=calibrate_to_genome_gc,
+        calibrate_to_genome_gc=calibrate_to_genome_gc, use_decoy_null=False,
     )
     sites_b, _ = footprint_tfs(
         dataset, tn5_model, motifs, cell_mask=m_b, chroms=chroms, alpha=alpha,
-        calibrate_to_genome_gc=calibrate_to_genome_gc,
+        calibrate_to_genome_gc=calibrate_to_genome_gc, use_decoy_null=False,
     )
     empty_s = pd.DataFrame(columns=["chrom", "center", "motif_id", "tf_name", "delta_fp_rate", "z_diff", "pvalue", "qvalue", "significant"])
     empty_t = pd.DataFrame(columns=["tf_name", "motif_id", "n_tested_sites", "mean_delta_fp", "z_tf_diff", "pvalue", "qvalue", "significant"])
@@ -657,7 +775,7 @@ def differential_footprinting(
 
     rA = np.where(ok, UA / np.maximum(TA, 1.0), 0.0)
     rB = np.where(ok, UB / np.maximum(TB, 1.0), 0.0)
-    # Cauchy-Schwarz paired-end fragment variance upper bound (2 cuts per fragment: Var(k(tL)+k(tR)) <= 2*(Var(tL)+Var(tR)))
+    # Cauchy-Schwarz paired-end fragment variance upper bound (2 cuts/fragment; also guards against dome concentration)
     var_diff = np.where(ok, 2.0 * v_mod * (1.0 / np.maximum(TA, 1.0) + 1.0 / np.maximum(TB, 1.0)), 1.0)
     z_raw = np.where(ok, (rA - rB) / np.sqrt(np.maximum(var_diff, 1e-12)), 0.0)
 

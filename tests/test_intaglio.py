@@ -969,9 +969,9 @@ def test_linking_distance_weighted_fdr_and_heavy_tail_null():
     lk_nb = intaglio.link_enhancers_to_genes(ds_nb, tss, rna_counts=Y_nb, rna_gene_names=tss["gene_name"].tolist(), alpha=0.05, seed=0)
     assert (int(lk_nb["significant"].sum()) if len(lk_nb) else 0) == 0
 
-    # 2. Planted true cis links -> high recall and controlled realized FDR across 5 seeds
+    # 2. Planted true cis links -> high recall and controlled realized FDR across 10 seeds
     fdrs, recs = [], []
-    for sd in range(5):
+    for sd in range(10):
         rs = np.random.default_rng(5100 + sd)
         X_m = rs.poisson(0.5, size=(n_cells, n_bins)).astype(np.float32)
         Y_m = rs.poisson(0.5, size=(n_cells, 60)).astype(np.float32)
@@ -993,6 +993,10 @@ def test_linking_distance_weighted_fdr_and_heavy_tail_null():
         recs.append(tp_c / 20.0)
     assert float(np.mean(recs)) >= 0.90, f"Planted link recall too low: {np.mean(recs):.3f}"
     assert float(np.mean(fdrs)) <= 0.10, f"Planted link realized FDR inflated: {np.mean(fdrs):.3f}"
+    # Verify conservative lfdr does not inflate low-z null pairs above 0.50 (no cis_prior double-counting)
+    low_z_null = lk[(lk["z_link"] < 1.2) & (~lk["significant"])]
+    if len(low_z_null) > 0:
+        assert float(low_z_null["p_link"].max()) < 0.50, f"Low-z null p_link inflated: {low_z_null['p_link'].max():.3f}"
 
 
 def test_compact_chromatin_store_parity_and_csc_hollow_spmm():
@@ -1311,7 +1315,7 @@ def test_store_batch_lossless_dtypes_elements_null_distal_plink_and_diff_fp_null
     sig10 = sig10[sig10["significant"]]
     assert len(sig10) == 10 and int(sig10["width_bp"].max()) <= 2048
 
-    # 3. Distal planted links retain continuous p_link = 1 - qvalue >= 0.90 even when sparse distal cis_prior == 0
+    # 3. Distal planted links retain continuous p_link = 1 - lfdr(z, d) >= 0.90 even when sparse distal cis_prior == 0
     n_cd, n_chr, n_el_c = 400, 8, 120
     X_d = rng.poisson(0.5, size=(n_cd, n_chr * n_el_c)).astype(np.float32)
     ch_d = np.repeat([f"chr{c + 1}" for c in range(n_chr)], n_el_c)
@@ -1373,3 +1377,95 @@ def test_store_batch_lossless_dtypes_elements_null_distal_plink_and_diff_fp_null
         tn5_n = intaglio.fit_tn5_bias_model(ds_n, fasta_path=fa_p, k_candidates=(6,))
         site_n, tf_n = intaglio.differential_footprinting(ds_n, tn5_n, [motif], group_a=(np.arange(40) < 20), alpha=0.05)
         assert int(site_n["significant"].sum()) == 0 and int(tf_n["significant"].sum()) == 0
+
+def test_v040_odd_kmer_tn5_symmetry_and_dinuc_mask():
+    """Verify odd k_core=(7, 9) Tn5 model is strictly centered [x-4..x+4], matches NumPy fallback, and has exact dinuc mask."""
+    rng = np.random.default_rng(404)
+    n9 = 1 << 18
+    ok = rng.uniform(10.0, 200.0, size=n9)
+    bk = np.full(n9, 100.0)
+    od = rng.uniform(10.0, 200.0, size=(20, 16))
+    bd = np.full((20, 16), 100.0)
+    tn5 = intaglio.Tn5BiasModel(
+        k_core=9, block_bp=180, chroms=["chr1"],
+        obs_kmer_chr={"chr1": ok}, bg_kmer_chr={"chr1": bk},
+        obs_dinuc_chr={"chr1": od}, bg_dinuc_chr={"chr1": bd},
+        obs_kmer_tot=ok, bg_kmer_tot=bk, obs_dinuc_tot=od, bg_dinuc_tot=bd,
+        eb_prior_pseudo=5.0, dinuc_weight=0.8, shift_L=0, shift_R=0, _loco_cache={}, eb_dinuc_pseudo=5.0,
+    )
+    _, ld = tn5.get_loco_log_tables()
+    # k=9 covers [x-4..x+4] -> dinucs p=6..13 masked, p=5 and p=14 active (zero gap, zero overlap)
+    assert np.all(ld[6:14] == 0.0)
+    assert np.any(ld[5] != 0.0) and np.any(ld[14] != 0.0)
+
+    bases = np.array(list("ACGT"))
+    seq = "".join(bases[rng.integers(0, 4, size=50_000)]).encode("ascii")
+    ctrs = np.arange(200, 49_000, 300, dtype=np.int32)
+    b_win = tn5.score_sequence_windows(seq, ctrs, half_window=40)
+    b_trk = tn5.score_chrom_track(seq, np.array([0]), np.array([50_000]))
+    b_win2 = tn5.score_sequence_windows(seq, ctrs, half_window=40, precomputed_track=b_trk)
+    assert np.allclose(b_win, b_win2, rtol=1e-5, atol=1e-6)
+
+
+def test_v040_not_elements_no_dead_gap_merge_and_exact_peak_widths():
+    """Verify width-ascending NOT + Pythagorean adjacent merge keeps separated enhancers crisp while merging uniform peaks."""
+    rng = np.random.default_rng(42)
+    n_c, n_b = 100, 1000
+    X_3e = rng.poisson(0.5 / n_c, size=(n_c, n_b)).astype(np.float32)
+    for p0 in (100, 128, 156):
+        X_3e[:, p0 : p0 + 2] += rng.poisson(20.0 / n_c, size=(n_c, 2)).astype(np.float32)
+    ds_3e = intaglio.from_tile_matrix(
+        sp.csr_matrix(X_3e), ["chr1"] * n_b, np.arange(n_b, dtype=np.int64) * 256,
+        np.full(n_b, 256, np.int32), min_leaf_count=1,
+    )
+    sig = intaglio.call_accessible_elements(ds_3e, alpha=0.05)
+    sig = sig[sig["significant"]]
+    assert len(sig) == 3 and all(int(w) == 512 for w in sig["width_bp"].tolist())
+
+
+def test_v040_censored_poisson_null_and_streaming_store_chunks():
+    """Verify rank-4 censored-Poisson saturation null suppresses sigma=2.0 heavy-tail noise and from_row_chunks matches from_csr."""
+    for sd in range(4):
+        rng = np.random.default_rng(20000 + sd)
+        N, P = 600, 2000
+        d_i = np.exp(rng.normal(0.0, 0.7, size=N))
+        r_j = np.exp(rng.normal(0.0, 2.0, size=P))
+        lam = np.outer(d_i, r_j)
+        lam *= 0.04 / np.mean(lam)
+        X = sp.csr_matrix(rng.poisson(np.minimum(lam, 500.0)).astype(np.float32))
+        ds = intaglio.from_tile_matrix(
+            X, ["chr1"] * P, np.arange(P, dtype=np.int64) * 512, np.full(P, 512, np.int32), min_leaf_count=1,
+        )
+        emb = intaglio.fit_embedding(ds, use_2shift=False, compute_knn=False, device="cpu", seed=sd)
+        assert emb.rank == 0, f"Heavy-tail sigma=2.0 pure noise emitted K*={emb.rank} on seed {sd}"
+
+    # CompactChromatinStore.from_row_chunks parity (merged sub-enhancer 256-bp bins, zero sp.vstack)
+    rng = np.random.default_rng(77)
+    n_c, n_b = 200, 400
+    ct = np.repeat(np.arange(2), 100)
+    rates = np.full((n_c, n_b), 0.1, dtype=np.float32)
+    rates[ct == 0, :60] = 2.0
+    rates[ct == 1, 60:120] = 2.0
+    X_m = sp.csr_matrix(rng.poisson(rates).astype(np.float32))
+    with tempfile.TemporaryDirectory() as td:
+        st_chunk = intaglio.CompactChromatinStore.from_row_chunks(
+            (X_m[i : i + 64] for i in range(0, n_c, 64)), shape=X_m.shape, dtype=np.uint8, store_dir=Path(td) / "sc", build_csc=True
+        )
+        st_full = intaglio.CompactChromatinStore.from_csr(X_m, store_dir=Path(td) / "sf", build_csc=True)
+        assert float(np.max(np.abs(st_chunk.tocsr().toarray() - st_full.tocsr().toarray()))) == 0.0
+        ds_st = intaglio.from_tile_matrix(
+            X_m, ["chr1"] * n_b, np.arange(n_b, dtype=np.int64) * 256, np.full(n_b, 256, np.int32),
+            min_leaf_count=1, store_dir=Path(td) / "ds_st",
+        )
+        ds_cs = intaglio.from_tile_matrix(
+            X_m, ["chr1"] * n_b, np.arange(n_b, dtype=np.int64) * 256, np.full(n_b, 256, np.int32),
+            min_leaf_count=1,
+        )
+        e_st = intaglio.fit_embedding(ds_st, use_2shift=True, compute_knn=False, device="cpu", seed=0)
+        e_cs = intaglio.fit_embedding(ds_cs, use_2shift=True, compute_knn=False, device="cpu", seed=0)
+        assert e_st.rank == e_cs.rank and e_st.rank >= 1
+        assert float(np.max(np.abs(e_st.embedding - e_cs.embedding))) < 1e-4
+        mp = e_st.save(Path(td) / "model_v040")
+        e_ld = intaglio.IntaglioEmbedding.load(mp)
+        assert float(np.max(np.abs(e_ld.transform(X_m) - e_st.embedding))) < 1e-4
+

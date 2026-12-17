@@ -582,7 +582,7 @@ int64_t intaglio_count_tn5_bias_chrom(
     const uint8_t* chrom_seq,    // length chrom_len
     int64_t chrom_len,
     int32_t block_bp,            // e.g. L_nuc (~168-200 bp)
-    int32_t k_core,              // 6 or 8 (central even k-mer centered on cut)
+    int32_t k_core,              // e.g. 7 or 9 (odd k_core is strictly centered on cut x: [x-half_k..x+half_k])
     int32_t shift_L,             // 0 for pre-shifted 10x fragments.tsv.gz, +4 for unshifted BAM BED
     int32_t shift_R,             // 0 for pre-shifted 10x fragments.tsv.gz, -5 for unshifted BAM BED
     double* obs_kmer,            // [4^k_core] weighted observed palindromic counts
@@ -664,10 +664,11 @@ int64_t intaglio_count_tn5_bias_chrom(
         for (int64_t i = 0; i < static_cast<int64_t>(cuts.size()); ++i) {
             int32_t x = cuts[i];
             double w = cut_weight[x / block_bp];
-            // Central k-mer [x - half_k, x + half_k)
+            // Central k-mer [x - half_k, x - half_k + k_core) (exact symmetric [x-h..x+h] for odd k)
             uint32_t code = 0;
             bool valid = true;
-            for (int d = -half_k; d < half_k; ++d) {
+            for (int j = 0; j < k_core; ++j) {
+                int d = j - half_k;
                 int b = base_to_2bit(chrom_seq[x + d]);
                 if (b < 0) { valid = false; break; }
                 code = (code << 2) | static_cast<uint32_t>(b);
@@ -723,7 +724,8 @@ int64_t intaglio_count_tn5_bias_chrom(
             for (int64_t x = s0; x < e0; x += 4) {
                 uint32_t code = 0;
                 bool valid = true;
-                for (int d = -half_k; d < half_k; ++d) {
+                for (int j = 0; j < k_core; ++j) {
+                    int d = j - half_k;
                     int bb = base_to_2bit(chrom_seq[x + d]);
                     if (bb < 0) { valid = false; break; }
                     code = (code << 2) | static_cast<uint32_t>(bb);
@@ -961,6 +963,7 @@ int32_t intaglio_rivera_walther_scan(
     int32_t max_w_bins,
     double screen_thresh,      // keep peaks with |T_MS| >= screen_thresh (e.g. 0.0)
     int32_t max_out,
+    int32_t minimal_first,     // 0 = |T_MS| descending, 1 = width ascending (NOT minimal significant intervals)
     int32_t* out_start_bin,    // [max_out]
     int32_t* out_end_bin,      // [max_out]
     double* out_score,         // [max_out] signed T_MS
@@ -1030,12 +1033,22 @@ int32_t intaglio_rivera_walther_scan(
     all_cands.reserve(total_c);
     for (auto& v : tl_cands) all_cands.insert(all_cands.end(), v.begin(), v.end());
 
-    // Greedy non-overlapping continuous localization ordered by |T_MS| descending
-    std::sort(all_cands.begin(), all_cands.end(), [](const Cand& a, const Cand& b) {
-        if (std::abs(a.score) != std::abs(b.score)) return std::abs(a.score) > std::abs(b.score);
-        if (a.s != b.s) return a.s < b.s;
-        return a.e < b.e;
-    });
+    // Non-overlapping localization: width-ascending (NOT) or |T_MS|-descending
+    if (minimal_first) {
+        std::sort(all_cands.begin(), all_cands.end(), [](const Cand& a, const Cand& b) {
+            int32_t wa = a.e - a.s;
+            int32_t wb = b.e - b.s;
+            if (wa != wb) return wa < wb;
+            if (std::abs(a.score) != std::abs(b.score)) return std::abs(a.score) > std::abs(b.score);
+            return a.s < b.s;
+        });
+    } else {
+        std::sort(all_cands.begin(), all_cands.end(), [](const Cand& a, const Cand& b) {
+            if (std::abs(a.score) != std::abs(b.score)) return std::abs(a.score) > std::abs(b.score);
+            if (a.s != b.s) return a.s < b.s;
+            return a.e < b.e;
+        });
+    }
 
     // Occupancy bitmask over n_pts for O(width) exact non-overlapping selection
     std::vector<uint8_t> occupied(n_pts, 0);
@@ -1084,6 +1097,7 @@ void intaglio_footprint_sites_chrom(
     const float* site_ksteric,      // [n_sites * win_len] physical IC * G_{4.5bp}
     int32_t n_sites,
     int32_t R_nfr,                  // win_len = 2 * R_nfr + 1
+    int32_t nfr_max,                // max short NFR fragment length for V-plot n_span / n_local_short
     double* out_U_fp,               // [n_sites]
     double* out_V_fp,               // [n_sites]
     int32_t* out_T_m,               // [n_sites]
@@ -1158,40 +1172,79 @@ void intaglio_footprint_sites_chrom(
             beta2 = c02 * R0 + c12 * R1 + c22 * R2;
         }
 
-        // Exact null variance per cut: sum_d (b_d / M0) * K_perp(d)^2
+        // Precompute b(d) and K_perp(d) across window [wL, wR] (win_len <= 201)
+        constexpr int32_t MAX_WIN = 256;
+        double kp_arr[MAX_WIN];
+        double b_arr[MAX_WIN];
+        double pair_var_cache[MAX_WIN];
+        const bool use_stack = (win_len <= MAX_WIN);
         double var_per_cut = 0.0;
         for (int32_t d = 0; d < win_len; ++d) {
             double b = std::max(1e-12, static_cast<double>(bm[d]));
             double u = static_cast<double>(d - R_nfr) * inv_R;
             double kp = static_cast<double>(km[d]) - (beta0 + beta1 * u + beta2 * u * u);
+            if (use_stack) {
+                kp_arr[d] = kp;
+                b_arr[d] = b;
+                pair_var_cache[d] = -1.0;
+            }
             var_per_cut += (b / M0) * kp * kp;
         }
-        out_V_fp[m] = static_cast<double>(T_m) * var_per_cut;
 
-        // Score observed cuts: U_fp = -sum_{x in cuts} K_perp(x) (positive = steric depletion!)
+        // Score observed cuts: U_fp = -sum_f [K_perp(tL) + K_perp(tR)] = -sum_{x in cuts in W_m} K_perp(x)
         double U = 0.0;
         for (const int32_t* it = it0; it < it1; ++it) {
             int32_t d = *it - wL;
-            double u = static_cast<double>(d - R_nfr) * inv_R;
-            double kp = static_cast<double>(km[d]) - (beta0 + beta1 * u + beta2 * u * u);
-            U -= kp;
+            if (use_stack) {
+                U -= kp_arr[d];
+            } else {
+                double u = static_cast<double>(d - R_nfr) * inv_R;
+                U -= static_cast<double>(km[d]) - (beta0 + beta1 * u + beta2 * u * u);
+            }
         }
         out_U_fp[m] = U;
 
-        // 2D V-plot short-fragment spanning count across [ctr - hw, ctr + hw]
+        // 2D V-plot short-fragment spanning count + exact paired-end Campbell variance for both-ends-in-window fragments
         const int32_t* sit0 = std::lower_bound(frag_mid_sorted, frag_mid_sorted + n_short, wL);
         const int32_t* sit1 = std::upper_bound(sit0, frag_mid_sorted + n_short, wR);
-        int32_t n_loc = static_cast<int32_t>(sit1 - sit0);
+        int32_t n_loc = 0;
         int32_t n_sp = 0;
+        int32_t n_both = 0;
+        double sum_pair_var = 0.0;
         int64_t idx0 = sit0 - frag_mid_sorted;
         int64_t idx1 = sit1 - frag_mid_sorted;
         int32_t coreL = ctr - hw;
         int32_t coreR = ctr + hw;
         for (int64_t idx = idx0; idx < idx1; ++idx) {
-            if (frag_tL_sorted[idx] < coreL && frag_tR_sorted[idx] > coreR) {
-                ++n_sp;
+            int32_t fl = frag_tL_sorted[idx];
+            int32_t fr = frag_tR_sorted[idx];
+            int32_t ell = fr - fl;
+            if (ell <= nfr_max) {
+                ++n_loc;
+                if (fl < coreL && fr > coreR) {
+                    ++n_sp;
+                }
+            }
+            if (use_stack && fl >= wL && fr <= wR && ell >= 0 && ell < win_len) {
+                ++n_both;
+                double pv = pair_var_cache[ell];
+                if (pv < 0.0) {
+                    double num = 0.0, den = 0.0;
+                    int32_t lim = win_len - ell;
+                    for (int32_t d = 0; d < lim; ++d) {
+                        double wd = b_arr[d] * b_arr[d + ell];
+                        double g = kp_arr[d] + kp_arr[d + ell];
+                        num += wd * g * g;
+                        den += wd;
+                    }
+                    pv = (den > 1e-18) ? (num / den) : (2.0 * var_per_cut);
+                    pair_var_cache[ell] = pv;
+                }
+                sum_pair_var += pv;
             }
         }
+        int32_t n_single = std::max(0, T_m - 2 * n_both);
+        out_V_fp[m] = static_cast<double>(n_single) * var_per_cut + sum_pair_var;
         out_N_local_short[m] = n_loc;
         out_N_span[m] = n_sp;
     }
@@ -1433,10 +1486,11 @@ void intaglio_score_tn5_track_chrom(
         int64_t e0 = std::min<int64_t>(chrom_len, span_ends[si]);
         for (int64_t x = s0; x < e0; ++x) {
             float lb = 0.0f;
-            if (x >= half_k && x + half_k <= chrom_len) {
+            if (x >= half_k && x + (k_core - half_k) <= chrom_len) {
                 uint32_t code = 0;
                 bool ok = true;
-                for (int32_t d = -half_k; d < half_k; ++d) {
+                for (int32_t j = 0; j < k_core; ++j) {
+                    int32_t d = j - half_k;
                     int b = base_to_2bit(chrom_seq[x + d]);
                     if (b < 0) { ok = false; break; }
                     code = (code << 2) | static_cast<uint32_t>(b);

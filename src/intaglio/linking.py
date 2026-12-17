@@ -27,6 +27,7 @@ def link_enhancers_to_genes(
     rna_gene_names: Optional[Sequence[str]] = None,
     rna_barcodes: Optional[Sequence[str]] = None,
     elements_df: Optional[pd.DataFrame] = None,
+    embedding: Optional[object] = None,
     max_cis_bp: int = 1_000_000,
     n_trans_per_gene: int = 5000,
     alpha: float = 0.05,
@@ -38,7 +39,7 @@ def link_enhancers_to_genes(
       zero dense genes x cells allocation!) while excluding self-overlapping elements within +-1 kb.
     - Optional `rna_barcodes` verifies/reorders Multiome RNA rows to match `dataset.barcodes`.
     - Uses leave-one-chromosome-out cross-fitted distance weights for valid distance-weighted BH FDR and
-      continuous tail-area confidence `p_link = 1 - qvalue` (zero discontinuous cliff at user `alpha`).
+      monotone distance-stratified empirical local FDR `p_link = 1 - f_0(z) / f_d(z)` (conservative pi_0 = 1).
     """
     X_in = dataset.X_leaf
     is_store = isinstance(X_in, CompactChromatinStore)
@@ -238,6 +239,24 @@ def link_enhancers_to_genes(
     n_tested_chr_dbin = np.zeros((n_chroms, n_dbins), dtype=np.int64)
     n_total_cis_tested = 0
 
+    # Build thin orthonormal FWL projection basis Q_Z spanning [1, cell_scale_gc, Z_bio]
+    cov_blocks = [np.ones((n_cells, 1), dtype=np.float64), cell_scale_gc / max(float(np.mean(cell_scale_gc)), 1e-12)]
+    if embedding is not None:
+        Z_bio = embedding.embedding if hasattr(embedding, "embedding") else np.asarray(embedding)
+        Z_bio = np.asarray(Z_bio, dtype=np.float64)
+        if Z_bio.ndim == 2 and Z_bio.shape[0] == n_cells and Z_bio.shape[1] > 0:
+            z_std = np.std(Z_bio, axis=0)
+            keep_z = np.isfinite(z_std) & (z_std > 1e-10)
+            if np.any(keep_z):
+                cov_blocks.append(Z_bio[:, keep_z] / z_std[keep_z][None, :])
+    Z_cov = np.hstack(cov_blocks)
+    if Z_cov.shape[1] < n_cells:
+        U_z, s_z, _ = np.linalg.svd(Z_cov, full_matrices=False)
+        s_cut = 1e-10 * max(float(s_z[0]) if s_z.size else 0.0, 1e-12)
+        Q_Z = np.ascontiguousarray(U_z[:, s_z > s_cut], dtype=np.float64)
+    else:
+        Q_Z = np.zeros((n_cells, 0), dtype=np.float64)
+
     rng = np.random.default_rng(seed + 9091)
     cand_g, cand_e, cand_d, cand_z, cand_cid = [], [], [], [], []
     trans_z_all = []
@@ -253,13 +272,13 @@ def link_enhancers_to_genes(
 
         mu_g = rna_depth * (y_tot / tot_rna)
         r_g = y_col - mu_g
+        if Q_Z.shape[1] > 0:
+            r_g = r_g - Q_Z @ (Q_Z.T @ r_g)
         r_g_var = float(np.sum(r_g * r_g))
         if r_g_var < 1e-12:
             continue
         r_g_norm = r_g / np.sqrt(r_g_var)
-        r_g_gc = r_g_norm @ cell_scale_gc
         r_g_sq = r_g_norm * r_g_norm
-        r_g_sq_gc = r_g_sq @ cell_scale_gc
 
         c_lo, c_hi = el_chr_bounds[g_cid]
         i0 = c_lo + int(np.searchsorted(el_mid[c_lo:c_hi], g_tss - max_cis_bp, side="left"))
@@ -282,13 +301,11 @@ def link_enhancers_to_genes(
 
         def _score_elements(e_idx: np.ndarray) -> np.ndarray:
             Xe = X_el[:, e_idx]
-            eb = el_bin_id[e_idx]
-            pi_e = pi_el_full[e_idx]
+            # Exact FWL-centered score & heteroskedastic Poisson sandwich variance in one sparse pass
+            # (cell_scale_gc lies in span(Q_Z), so s_exp = pi_e * (r_g_norm @ cell_scale_gc) == 0)
             s_obs = np.asarray(r_g_norm @ Xe).ravel().astype(np.float64)
-            s_exp = pi_e * r_g_gc[eb]
-            num = s_obs - s_exp
-            var = np.maximum(pi_e * r_g_sq_gc[eb], 1e-12)
-            return num / np.sqrt(var)
+            v_hat = np.asarray(r_g_sq @ Xe).ravel().astype(np.float64)
+            return np.where(v_hat > 1e-12, s_obs / np.sqrt(np.maximum(v_hat, 1e-12)), 0.0)
 
         z_cis_raw = _score_elements(cis_e)
         z_trans_raw = _score_elements(trans_e)
@@ -385,9 +402,57 @@ def link_enhancers_to_genes(
     qvals[ord_p] = q_s
 
     sig = qvals <= alpha
-    # Continuous monotone tail-area confidence (1 - qvalue): zero cliff at user alpha,
-    # never double-counts cis_prior (so significant distal links retain p_link >= 1 - alpha).
-    p_link = np.clip(1.0 - qvals, 0.0, 1.0)
+    # Monotone distance-stratified conservative empirical local FDR (pi_0 = 1): p_link = 1 - f_0(z) / f_d(z)
+    p_link = np.zeros_like(qvals, dtype=np.float64)
+    if z_cis_all.size > 0:
+        z_hi = max(float(np.percentile(z_cis_all, 99.9)), float(zt_sorted[-1]), 4.0) + 1.0
+        z_lo = 0.0
+        n_g = 256
+        grid = np.linspace(z_lo, z_hi, n_g)
+        dx = grid[1] - grid[0]
+        bw = max(0.25, 1.06 * max(float(np.std(zt_sorted)), 0.5) * (max(n_zt, 2.0) ** (-0.2)))
+        rad = min(n_g // 2 - 1, max(1, int(np.ceil(4.0 * bw / dx))))
+        kx = np.arange(-rad, rad + 1, dtype=np.float64) * dx
+        kern = np.exp(-0.5 * (kx / bw) ** 2); kern /= kern.sum()
+
+        def _kde_pos(vals: np.ndarray, total_n: float) -> np.ndarray:
+            iv = vals[(vals >= z_lo - 0.5 * dx) & (vals <= z_hi + 0.5 * dx)]
+            if iv.size == 0 or total_n <= 0.0:
+                return np.zeros(n_g, dtype=np.float64)
+            h, _ = np.histogram(iv, bins=n_g, range=(z_lo - 0.5 * dx, z_hi + 0.5 * dx), density=True)
+            h *= float(iv.size) / max(total_n, 1.0)
+            return np.convolve(h, kern, mode="same")
+
+        f0_g = _kde_pos(zt_sorted[zt_sorted >= z_lo], n_zt)
+        f0_floor = 1.0 / (max(n_zt, 10.0) * bw * np.sqrt(2.0 * np.pi))
+        f_all_g = _kde_pos(z_cis_all, float(n_total_cis_tested))
+        fc_floor = 1.0 / (max(float(n_total_cis_tested), 10.0) * bw * np.sqrt(2.0 * np.pi))
+
+        # Fit global monotone density ratio on pooled cis vs trans (fallback when a distance bin is sparse)
+        lfdr_base_g = np.clip(np.maximum(f0_g, f0_floor) / np.maximum(f_all_g, np.maximum(f0_g, fc_floor)), 0.0, 1.0)
+        iso_l = IsotonicRegression(increasing=False, y_min=0.0, y_max=1.0, out_of_bounds="clip")
+        iso_l.fit(grid, lfdr_base_g, sample_weight=np.maximum(f_all_g, 1e-8))
+        for b in range(n_dbins):
+            mb = (cand_db == b)
+            if not np.any(mb):
+                continue
+            nt_b = float(tot_tested_dbin[b])
+            if int(mb.sum()) >= 100 and nt_b >= 200:
+                fb_g = _kde_pos(z_cis_all[mb], nt_b)
+                fb_floor = 1.0 / (max(nt_b, 10.0) * bw * np.sqrt(2.0 * np.pi))
+                ratio_b = np.clip(np.maximum(f0_g, f0_floor) / np.maximum(fb_g, np.maximum(f0_g, fb_floor)), 0.0, 1.0)
+                iso_b = IsotonicRegression(increasing=False, y_min=0.0, y_max=1.0, out_of_bounds="clip")
+                iso_b.fit(grid, ratio_b, sample_weight=np.maximum(fb_g, 1e-8))
+                lf_b = iso_b.predict(np.clip(z_cis_all[mb], z_lo, z_hi))
+            else:
+                lf_b = iso_l.predict(np.clip(z_cis_all[mb], z_lo, z_hi))
+            # f_0(z) / f_b(z) already captures distance enrichment via f_b (conservative pi_0 = 1; do not multiply by 1 - pi_cis_d)
+            lf_b = np.clip(lf_b, 0.0, 1.0)
+            # Beyond the KDE grid ceiling z_hi, cap lfdr by the empirical-tail q-value so extreme hits approach p_link = 1
+            beyond = z_cis_all[mb] > z_hi
+            if np.any(beyond):
+                lf_b[beyond] = np.minimum(lf_b[beyond], qvals[mb][beyond])
+            p_link[mb] = np.clip(1.0 - lf_b, 0.0, 1.0)
 
     df = pd.DataFrame({
         "chrom": [dataset.chroms[int(c)] for c in el_cids[el_all]],
@@ -412,7 +477,7 @@ def to_nomos_prior(
     tfs: Optional[Sequence[str]] = None,
     genes: Optional[Sequence[str]] = None,
     min_p_bind: float = 0.05,
-    min_p_link: float = 0.95,
+    min_p_link: float = 0.50,
 ) -> pd.DataFrame:
     """Export calibrated dimensionless Noisy-OR TF x Gene prior matrix for nomos.Nomos().fit(..., prior=df)."""
     if tfs is None:

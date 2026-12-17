@@ -127,6 +127,78 @@ class CompactChromatinStore:
         (sdir / "meta.json").write_text(json.dumps(meta))
         return cls(sdir, (n_rows, n_cols), nnz, dtype=st_dtype, has_csc=has_csc, temp_owned=temp_owned)
 
+    @classmethod
+    def from_row_chunks(
+        cls,
+        chunk_iter: Iterator[sp.spmatrix],
+        shape: Tuple[int, int],
+        dtype: str | np.dtype = "float32",
+        store_dir: Optional[str | Path] = None,
+        build_csc: bool = True,
+    ) -> "CompactChromatinStore":
+        """Stream CSR row chunks directly to disk-backed memmap files without ever calling sp.vstack."""
+        n_rows, n_cols = int(shape[0]), int(shape[1])
+        if n_cols >= (1 << 31):
+            raise ValueError(f"Column count {n_cols} exceeds int32 capacity.")
+        st_dtype = np.dtype(dtype)
+        temp_owned = store_dir is None
+        sdir = Path(tempfile.mkdtemp(prefix="intaglio_store_")) if temp_owned else Path(store_dir)
+        sdir.mkdir(parents=True, exist_ok=True)
+
+        indptr = np.empty(n_rows + 1, dtype=np.int64)
+        indptr[0] = 0
+        row_cur = 0
+        nnz_cur = 0
+        is_int = np.issubdtype(st_dtype, np.integer)
+
+        with open(sdir / "csr_indices.bin", "wb") as f_idx, open(sdir / "csr_data.bin", "wb") as f_dat:
+            for Xc in chunk_iter:
+                Xc_csr = Xc if sp.isspmatrix_csr(Xc) else Xc.tocsr()
+                nr = int(Xc_csr.shape[0])
+                if int(Xc_csr.shape[1]) != n_cols:
+                    raise ValueError(f"Chunk columns {Xc_csr.shape[1]} != declared shape[1] {n_cols}.")
+                if nr == 0:
+                    continue
+                if row_cur + nr > n_rows:
+                    raise ValueError(f"Chunk rows exceed declared shape ({row_cur + nr} > {n_rows}).")
+                indptr[row_cur + 1 : row_cur + nr + 1] = Xc_csr.indptr[1:].astype(np.int64) + nnz_cur
+                if Xc_csr.nnz > 0:
+                    np.ascontiguousarray(Xc_csr.indices, dtype=np.int32).tofile(f_idx)
+                    if is_int:
+                        ii = np.iinfo(st_dtype)
+                        cd = Xc_csr.data
+                        if not np.all(np.isfinite(cd)):
+                            raise ValueError(f"Non-finite values cannot be stored as {st_dtype}.")
+                        if float(cd.min()) < float(ii.min) or float(cd.max()) > float(ii.max):
+                            raise ValueError(f"Chunk values [{cd.min()}, {cd.max()}] overflow {st_dtype}.")
+                        if not np.issubdtype(cd.dtype, np.integer) and not np.all(cd == np.rint(cd)):
+                            raise ValueError(f"Non-integer values cannot be stored losslessly as {st_dtype}.")
+                        np.ascontiguousarray(np.rint(cd), dtype=st_dtype).tofile(f_dat)
+                    else:
+                        np.ascontiguousarray(Xc_csr.data, dtype=st_dtype).tofile(f_dat)
+                row_cur += nr
+                nnz_cur += int(Xc_csr.nnz)
+
+        if row_cur != n_rows:
+            raise ValueError(f"Chunk row total {row_cur} != declared shape[0] {n_rows}.")
+        if nnz_cur == 0:
+            (sdir / "csr_indices.bin").unlink(missing_ok=True)
+            (sdir / "csr_data.bin").unlink(missing_ok=True)
+
+        indptr_mm = np.memmap(sdir / "csr_indptr.bin", dtype=np.int64, mode="w+", shape=(n_rows + 1,))
+        indptr_mm[:] = indptr
+        indptr_mm.flush()
+        del indptr_mm
+
+        has_csc = False
+        if build_csc:
+            cls._build_csc_on_disk(sdir, n_rows, n_cols, nnz_cur, st_dtype)
+            has_csc = True
+
+        meta = {"shape": [n_rows, n_cols], "nnz": nnz_cur, "dtype": st_dtype.name, "has_csc": has_csc}
+        (sdir / "meta.json").write_text(json.dumps(meta))
+        return cls(sdir, (n_rows, n_cols), nnz_cur, dtype=st_dtype, has_csc=has_csc, temp_owned=temp_owned)
+
     @staticmethod
     def _build_csc_on_disk(
         sdir: Path,

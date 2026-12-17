@@ -84,6 +84,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
         ctypes.c_int32, ctypes.c_double, ctypes.c_double,
         ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_int32,
+        ctypes.c_int32,
         c_i32_p, c_i32_p, c_f64_p, c_f64_p,
     ]
     lib.intaglio_rivera_walther_scan.restype = ctypes.c_int32
@@ -92,7 +93,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_i32_p, ctypes.c_int64,
         c_i32_p, c_i32_p, c_i32_p, ctypes.c_int64,
         c_i32_p, c_i32_p, c_f32_p, c_f32_p,
-        ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
         c_f64_p, c_f64_p, c_i32_p, c_i32_p, c_i32_p, c_i32_p,
     ]
     lib.intaglio_footprint_sites_chrom.restype = None
