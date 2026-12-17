@@ -2,6 +2,9 @@
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
+
+https://github.com/user-attachments/assets/a77735ed-8e04-4863-ae24-bb29bc1da9e8
+
 **Zero-tuning, peak-free single-cell ATAC-seq and Multiome chromatin accessibility, Tn5-deconvolved transcription factor footprinting, and cis-regulatory linking.**
 
 INTAGLIO replaces ad-hoc peak calling (`MACS2/3`), sequencing-depth-confounded `TF-IDF + LSI` dimensionality reduction (`Signac` / `ArchR` / `SnapATAC2`), and Monte Carlo background-peak motif scoring (`chromVAR`) with a single unified inhomogeneous Poisson point-process framework operating directly on raw Tn5 fragment files or sparse chromatin tile matrices.
