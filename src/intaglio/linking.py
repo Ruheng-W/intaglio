@@ -10,7 +10,8 @@ from sklearn.isotonic import IsotonicRegression
 
 from .embedding import _build_gc_bin_basis, _compute_cell_gc_coeffs
 from .fragments import ChromatinDataset
-from .tn5_bias import GC_BINS, _build_gc_partition, _eval_stieltjes_deg2, eval_gc_bin_tilts, fit_cell_gc_tilts
+from .store import CompactChromatinStore
+from .tn5_bias import GC_BINS, _eval_stieltjes_deg2, eval_gc_bin_tilts, fit_cell_gc_tilts
 
 
 _EMPTY_LINK_COLS = [
@@ -24,6 +25,7 @@ def link_enhancers_to_genes(
     tss_df: pd.DataFrame,
     rna_counts: Optional[sp.spmatrix] = None,
     rna_gene_names: Optional[Sequence[str]] = None,
+    rna_barcodes: Optional[Sequence[str]] = None,
     elements_df: Optional[pd.DataFrame] = None,
     max_cis_bp: int = 1_000_000,
     n_trans_per_gene: int = 5000,
@@ -32,19 +34,21 @@ def link_enhancers_to_genes(
 ) -> pd.DataFrame:
     """Unsmoothed, depth- and GC-controlled cross-modal enhancer-to-gene cis-linking.
 
-    Uses raw paired Multiome RNA counts (or raw ATAC TSS chromatin counts strictly excluding
-    self-overlapping elements within +-1 kb of the TSS in ATAC-only mode) against raw
-    peak-free element counts, calibrated against trans-chromosome null pairs with untrimmed
-    Benjamini-Hochberg FDR and monotone isotonic cis-over-trans distance priors.
+    - ATAC-only mode builds TSS activity via ONE sparse matrix multiply `X_leaf @ M_tss` (seconds vs days,
+      zero dense genes x cells allocation!) while excluding self-overlapping elements within +-1 kb.
+    - Optional `rna_barcodes` verifies/reorders Multiome RNA rows to match `dataset.barcodes`.
+    - Uses leave-one-chromosome-out cross-fitted distance weights for valid distance-weighted BH FDR and
+      continuous tail-area confidence `p_link = 1 - qvalue` (zero discontinuous cliff at user `alpha`).
     """
-    X_csr = dataset.X_leaf.tocsr().astype(np.float32)
-    n_cells, n_leaves = X_csr.shape
+    X_in = dataset.X_leaf
+    is_store = isinstance(X_in, CompactChromatinStore)
+    n_cells, n_leaves = X_in.shape
     if n_cells < 10 or len(tss_df) == 0:
         return pd.DataFrame(columns=_EMPTY_LINK_COLS)
 
     # 1. Fit per-cell Stieltjes degree-3 GC tilts in ONE consistent coordinate basis
     eta, _, _, _, st_params = fit_cell_gc_tilts(dataset, use_huber_background=True)
-    cell_depth_full = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64)
+    cell_depth_full = np.asarray(X_in.sum(axis=1)).ravel().astype(np.float64)
     tot_depth_full = max(float(cell_depth_full.sum()), 1.0)
 
     # 2. Build element matrix X_el (either user elements_df or active genomic leaves)
@@ -52,7 +56,6 @@ def link_enhancers_to_genes(
         chr_to_cid = {c: i for i, c in enumerate(dataset.chroms)}
         rows_m, cols_m = [], []
         el_cids, el_st, el_en, el_gc_list = [], [], [], []
-        # Pre-index sorted leaves per chromosome with prefix max end for variable-width safety
         chr_leaves = {}
         for cid in range(len(dataset.chroms)):
             lidx = np.flatnonzero(dataset.leaf_chrom_idx == cid)
@@ -65,11 +68,9 @@ def link_enhancers_to_genes(
 
         for row in elements_df.itertuples(index=False):
             ch = str(row.chrom)
-            if ch not in chr_to_cid:
+            if ch not in chr_to_cid or chr_to_cid[ch] not in chr_leaves:
                 continue
             cid = chr_to_cid[ch]
-            if cid not in chr_leaves:
-                continue
             lidx, st_c, pmax_e = chr_leaves[cid]
             i0 = int(np.searchsorted(pmax_e, int(row.start), side="right"))
             i1 = int(np.searchsorted(st_c, int(row.end), side="left"))
@@ -88,20 +89,23 @@ def link_enhancers_to_genes(
             (np.ones(sum(r.size for r in rows_m), dtype=np.float32), (np.concatenate(rows_m), np.concatenate(cols_m))),
             shape=(n_leaves, len(el_cids)),
         )
-        X_el = (X_csr @ M_el).tocsc()
+        if is_store:
+            X_el = sp.vstack([(Xc @ M_el).tocsc() for _, _, Xc in X_in.iter_row_chunks(32768, dtype=np.float32)], format="csc")
+        else:
+            X_el = (X_in @ M_el).tocsc()
         el_cids = np.array(el_cids, dtype=np.int32)
         el_st = np.array(el_st, dtype=np.int64)
         el_en = np.array(el_en, dtype=np.int64)
         el_gc = np.array(el_gc_list, dtype=np.float64)
     else:
-        col_tot = np.asarray(X_csr.sum(axis=0)).ravel()
+        col_tot = np.asarray(X_in.sum(axis=0)).ravel()
         active = col_tot >= max(5.0, float(np.median(col_tot[col_tot > 0])) if np.any(col_tot > 0) else 5.0)
         if not np.any(active):
             active = col_tot > 0
         sel = np.flatnonzero(active)
         if sel.size == 0:
             return pd.DataFrame(columns=_EMPTY_LINK_COLS)
-        X_el = X_csr[:, sel].tocsc()
+        X_el = X_in.tocsc_cols(sel) if is_store else X_in[:, sel].tocsc()
         el_cids = dataset.leaf_chrom_idx[sel].astype(np.int32)
         el_st = dataset.leaf_start_bp[sel].astype(np.int64)
         el_en = el_st + dataset.leaf_width_bp[sel].astype(np.int64)
@@ -111,7 +115,6 @@ def link_enhancers_to_genes(
     if n_el < 5:
         return pd.DataFrame(columns=_EMPTY_LINK_COLS)
 
-    # Sort elements by (chrom, start) for O(log n_el) cis lookup per gene
     ord_el = np.lexsort((el_st, el_cids))
     X_el = X_el[:, ord_el].tocsc()
     el_cids = el_cids[ord_el]
@@ -120,10 +123,8 @@ def link_enhancers_to_genes(
     el_gc = el_gc[ord_el]
     el_mid = el_st + ((el_en - el_st) >> 1)
 
-    # Exact element expectation in the FROZEN genome-wide Stieltjes basis (fixes both 1/f blowup & basis mismatch!)
     el_tot = np.asarray(X_el.sum(axis=0)).ravel().astype(np.float64)
-    pi_el_full = el_tot / tot_depth_full  # fraction of FULL genome fragments falling in element e
-    # Partition elements into GC bins using the SAME frozen st_params from fit_cell_gc_tilts!
+    pi_el_full = el_tot / tot_depth_full
     Q_el = _eval_stieltjes_deg2(el_gc, st_params)
     if float(np.std(el_gc)) < 1e-4 or st_params[3] <= 1e-5:
         el_bin_id = np.zeros(n_el, dtype=np.int32)
@@ -147,18 +148,25 @@ def link_enhancers_to_genes(
 
     h_el_bins = eval_gc_bin_tilts(eta, el_hist_Q)
     B_el, gl_mass = _build_gc_bin_basis(el_bin_id, np.maximum(pi_el_full, 1e-15), n_bins=n_gcb)
-    # CRITICAL: _compute_cell_gc_coeffs normalizes alpha @ gl_mass == 1.0, whereas sum(pi_el_full) = f <= 1.0!
-    # Multiplying by gl_mass.sum() restores exact E[X_{i,e}] = depth_i * pi_el_full[e] * h_i(g_e) / Z_i!
     alpha_el = _compute_cell_gc_coeffs(h_el_bins, gl_mass).astype(np.float64) * float(gl_mass.sum())
-    cell_scale_gc = (cell_depth_full[:, None] * alpha_el).astype(np.float64)  # (n_cells, n_gcb)
+    cell_scale_gc = (cell_depth_full[:, None] * alpha_el).astype(np.float64)
 
-    # 3. Prepare raw unsmoothed gene expression Y (Multiome RNA or ATAC-only TSS chromatin)
+    # 3. Prepare raw unsmoothed gene expression Y (Multiome RNA or single-sparse-product ATAC-only TSS chromatin!)
     chr_to_cid = {c: i for i, c in enumerate(dataset.chroms)}
     atac_only = (rna_counts is None)
     if not atac_only:
         if rna_gene_names is None:
             raise ValueError("rna_gene_names must be provided when rna_counts is supplied.")
         Y_csc = sp.csc_matrix(rna_counts, dtype=np.float32)
+        if rna_barcodes is not None:
+            rb_map = {str(b): i for i, b in enumerate(rna_barcodes)}
+            idx_align = [rb_map.get(str(b), -1) for b in dataset.barcodes]
+            if any(i < 0 for i in idx_align):
+                n_miss = sum(1 for i in idx_align if i < 0)
+                raise ValueError(f"rna_barcodes is missing {n_miss} of {n_cells} dataset barcodes.")
+            Y_csc = Y_csc.tocsr()[idx_align, :].tocsc()
+        elif Y_csc.shape[0] != n_cells:
+            raise ValueError(f"rna_counts has {Y_csc.shape[0]} rows, expected {n_cells} cells.")
         g2col = {str(g): i for i, g in enumerate(rna_gene_names)}
         rna_depth = np.asarray(Y_csc.sum(axis=1)).ravel().astype(np.float64)
         tot_rna = max(float(rna_depth.sum()), 1.0)
@@ -169,10 +177,7 @@ def link_enhancers_to_genes(
             if gn in g2col and ch in chr_to_cid:
                 valid_genes.append((gn, chr_to_cid[ch], int(row.tss), g2col[gn]))
     else:
-        # ATAC-only mode: raw TSS chromatin activity in [tss - 1000, tss + 1000]
-        # (elements overlapping [tss - 1000, tss + 1000] will be strictly excluded from cis tests below!)
-        valid_genes = []
-        tss_vecs = []
+        # Single sparse multiply X_leaf @ M_tss (avoids per-gene CSR slicing and dense N x G arrays)
         chr_l = {}
         for cid in range(len(dataset.chroms)):
             lidx = np.flatnonzero(dataset.leaf_chrom_idx == cid)
@@ -182,6 +187,9 @@ def link_enhancers_to_genes(
                 lidx = lidx[ord_c]; st_c = st_c[ord_c]
                 en_c = st_c + dataset.leaf_width_bp[lidx].astype(np.int64)
                 chr_l[cid] = (lidx, st_c, np.maximum.accumulate(en_c))
+
+        rows_t, cols_t = [], []
+        cand_genes = []
         for row in tss_df.itertuples(index=False):
             ch = str(row.chrom)
             if ch not in chr_to_cid or chr_to_cid[ch] not in chr_l:
@@ -193,20 +201,29 @@ def link_enhancers_to_genes(
             i1 = int(np.searchsorted(st_c, tpos + 1000, side="left"))
             if i1 <= i0:
                 continue
-            y_g = np.asarray(X_csr[:, lidx[i0:i1]].sum(axis=1)).ravel().astype(np.float32)
-            if float(y_g.sum()) >= 10.0:
-                valid_genes.append((str(row.gene_name), cid, tpos, len(tss_vecs)))
-                tss_vecs.append(y_g)
-        if not valid_genes:
+            gid = len(cand_genes)
+            cand_genes.append((str(row.gene_name), cid, tpos, gid))
+            rows_t.append(lidx[i0:i1].astype(np.int32))
+            cols_t.append(np.full(i1 - i0, gid, dtype=np.int32))
+        if not cand_genes:
             return pd.DataFrame(columns=_EMPTY_LINK_COLS)
-        Y_csc = sp.csc_matrix(np.column_stack(tss_vecs), dtype=np.float32)
+        M_tss = sp.csc_matrix(
+            (np.ones(sum(r.size for r in rows_t), dtype=np.float32), (np.concatenate(rows_t), np.concatenate(cols_t))),
+            shape=(n_leaves, len(cand_genes)),
+            dtype=np.float32,
+        )
+        if is_store:
+            Y_csc = sp.vstack([(Xc @ M_tss).tocsc() for _, _, Xc in X_in.iter_row_chunks(32768, dtype=np.float32)], format="csc")
+        else:
+            Y_csc = (X_in @ M_tss).tocsc()
+        g_tots = np.asarray(Y_csc.sum(axis=0)).ravel()
+        valid_genes = [g for g in cand_genes if float(g_tots[g[3]]) >= 5.0]
         rna_depth = cell_depth_full
         tot_rna = tot_depth_full
 
     if not valid_genes:
         return pd.DataFrame(columns=_EMPTY_LINK_COLS)
 
-    # Pre-compute per-chrom element slice ranges for O(log n_el) cis lookup!
     el_chr_bounds = {}
     for cid in range(len(dataset.chroms)):
         lo = int(np.searchsorted(el_cids, cid, side="left"))
@@ -214,16 +231,15 @@ def link_enhancers_to_genes(
         if hi > lo:
             el_chr_bounds[cid] = (lo, hi)
 
-    # Pre-compute log-spaced cis distance bins [0, max_cis_bp] for UNTRIMMED empirical excess prior
     n_dbins = 12
+    n_chroms = len(dataset.chroms)
     dbin_edges = np.concatenate([[0.0], np.geomspace(2000.0, float(max_cis_bp), n_dbins)])
-    n_tested_per_dbin = np.zeros(n_dbins, dtype=np.int64)
+    # Track UNTRIMMED tested counts per (chrom, distance_bin) for leave-one-chromosome-out cross-fitted IHW!
+    n_tested_chr_dbin = np.zeros((n_chroms, n_dbins), dtype=np.int64)
     n_total_cis_tested = 0
 
     rng = np.random.default_rng(seed + 9091)
-    # Keep per-bin cis z-scores strictly ONLY for tail candidates (we track FULL n_tested_per_dbin & n_total_cis_tested!)
-    # Store (gene_name, el_idx, dist, z_cis) for candidates with z_cis > 0, and compute exact untrimmed stats!
-    cand_g, cand_e, cand_d, cand_z = [], [], [], []
+    cand_g, cand_e, cand_d, cand_z, cand_cid = [], [], [], [], []
     trans_z_all = []
     all_el_idx = np.arange(n_el, dtype=np.int32)
 
@@ -235,18 +251,16 @@ def link_enhancers_to_genes(
         if y_tot < 5.0:
             continue
 
-        # Depth-controlled gene residual r_g = y_g - rna_depth * (y_tot / tot_rna)
         mu_g = rna_depth * (y_tot / tot_rna)
         r_g = y_col - mu_g
         r_g_var = float(np.sum(r_g * r_g))
         if r_g_var < 1e-12:
             continue
         r_g_norm = r_g / np.sqrt(r_g_var)
-        r_g_gc = r_g_norm @ cell_scale_gc  # (n_gcb,)
+        r_g_gc = r_g_norm @ cell_scale_gc
         r_g_sq = r_g_norm * r_g_norm
         r_g_sq_gc = r_g_sq @ cell_scale_gc
 
-        # Fast O(log n_el) cis slice on chromosome g_cid
         c_lo, c_hi = el_chr_bounds[g_cid]
         i0 = c_lo + int(np.searchsorted(el_mid[c_lo:c_hi], g_tss - max_cis_bp, side="left"))
         i1 = c_lo + int(np.searchsorted(el_mid[c_lo:c_hi], g_tss + max_cis_bp, side="right"))
@@ -254,14 +268,12 @@ def link_enhancers_to_genes(
             continue
         cis_e = np.arange(i0, i1, dtype=np.int32)
 
-        # In ATAC-only mode, strictly exclude elements overlapping the gene's own TSS window [tss-1000, tss+1000]!
         if atac_only:
             not_self = (el_en[cis_e] <= g_tss - 1000) | (el_st[cis_e] >= g_tss + 1000)
             cis_e = cis_e[not_self]
             if cis_e.size == 0:
                 continue
 
-        # Trans-chromosome matched null pool (elements strictly on other chromosomes)
         trans_pool = all_el_idx[(all_el_idx < c_lo) | (all_el_idx >= c_hi)]
         if trans_pool.size == 0:
             continue
@@ -287,19 +299,18 @@ def link_enhancers_to_genes(
         trans_z_all.append(z_trans)
 
         dists = np.abs(el_mid[cis_e] - g_tss)
-        # Accumulate UNTRIMMED denominator counts per distance bin & total tested cis pairs!
         db_idx = np.clip(np.digitize(dists, dbin_edges[1:-1]), 0, n_dbins - 1)
-        n_tested_per_dbin += np.bincount(db_idx, minlength=n_dbins)
+        n_tested_chr_dbin[g_cid] += np.bincount(db_idx, minlength=n_dbins)
         n_total_cis_tested += int(cis_e.size)
 
-        # Store positive z_cis candidates (since we only test positive enhancer-gene activation;
-        # full n_total_cis_tested and n_tested_per_dbin are preserved for exact untrimmed BH & prior!)
         pos_m = z_cis > 1.0
         if np.any(pos_m):
-            cand_g.extend([g_name] * int(pos_m.sum()))
+            n_p = int(pos_m.sum())
+            cand_g.extend([g_name] * n_p)
             cand_e.append(cis_e[pos_m])
             cand_d.append(dists[pos_m])
             cand_z.append(z_cis[pos_m])
+            cand_cid.append(np.full(n_p, g_cid, dtype=np.int32))
 
     if not cand_e or not trans_z_all or n_total_cis_tested == 0:
         return pd.DataFrame(columns=_EMPTY_LINK_COLS)
@@ -307,6 +318,7 @@ def link_enhancers_to_genes(
     el_all = np.concatenate(cand_e)
     dist_all = np.concatenate(cand_d)
     z_cis_all = np.concatenate(cand_z)
+    cid_all = np.concatenate(cand_cid)
     zt_sorted = np.sort(np.concatenate(trans_z_all))
     n_zt = float(zt_sorted.size)
 
@@ -315,44 +327,57 @@ def link_enhancers_to_genes(
     n_ge = n_zt - idx_t
     p_trans = (n_ge + 1.0) / (n_zt + 1.0)
 
-    # 5. UNTRIMMED monotone isotonic cis-over-trans excess prior P_cis(d) (zero trimming bias!)
+    # 5. Leave-one-chromosome-out cross-fitted monotone isotonic cis-over-trans prior & distance weights
     z_99 = float(np.percentile(zt_sorted, 99.0))
     cand_db = np.clip(np.digitize(dist_all, dbin_edges[1:-1]), 0, n_dbins - 1)
-    n_exceed_bin = np.bincount(cand_db, weights=(z_cis_all >= z_99).astype(np.int64), minlength=n_dbins)
+    n_exceed_chr_dbin = np.zeros((n_chroms, n_dbins), dtype=np.int64)
+    exc_mask = z_cis_all >= z_99
+    if np.any(exc_mask):
+        np.add.at(n_exceed_chr_dbin, (cid_all[exc_mask], cand_db[exc_mask]), 1)
 
-    bin_mid, bin_rate, bin_w = [], [], []
-    for b in range(n_dbins):
-        nt = int(n_tested_per_dbin[b])
-        if nt >= 20:
-            bin_mid.append(0.5 * (dbin_edges[b] + dbin_edges[b + 1]))
-            bin_rate.append(float(n_exceed_bin[b]) / float(nt))
-            bin_w.append(float(nt))
-
-    if len(bin_mid) >= 2:
-        iso = IsotonicRegression(increasing=False, y_min=0.0, y_max=1.0, out_of_bounds="clip")
-        iso.fit(np.array(bin_mid), np.array(bin_rate), sample_weight=np.array(bin_w))
-        rate_at_d = iso.predict(dist_all.astype(np.float64))
-    else:
-        rate_at_d = np.full(dist_all.size, float(n_exceed_bin.sum()) / max(float(n_total_cis_tested), 1.0))
-
-    # Exact untrimmed excess above 1% trans baseline -> naturally 0.0 everywhere under pure null!
-    pi_cis_d = np.clip((rate_at_d - 0.01) / np.maximum(rate_at_d, 0.01), 0.0, 0.99)
-
-    # 6. UNTRIMMED distance-weighted Benjamini-Hochberg FDR across ALL n_total_cis_tested pairs:
-    #    weights each distance bin by its untrimmed monotone cis-enrichment prior pi_bin[b] + 0.01, normalized so
-    #    the exact average weight across ALL n_total_cis_tested pairs equals 1.000 (on pure null: w == 1.0!).
+    tot_tested_dbin = n_tested_chr_dbin.sum(axis=0)
+    tot_exceed_dbin = n_exceed_chr_dbin.sum(axis=0)
     bin_centers = 0.5 * (dbin_edges[:-1] + dbin_edges[1:])
-    if len(bin_mid) >= 2:
-        rate_bin_all = iso.predict(bin_centers)
-    else:
-        rate_bin_all = np.full(n_dbins, float(n_exceed_bin.sum()) / max(float(n_total_cis_tested), 1.0))
-    pi_bin_all = np.clip((rate_bin_all - 0.01) / np.maximum(rate_bin_all, 0.01), 0.0, 0.99)
-    raw_w_bin = pi_bin_all + 0.01
-    mean_w_all = float(np.sum(n_tested_per_dbin * raw_w_bin)) / max(float(n_total_cis_tested), 1.0)
-    w_bin = raw_w_bin / max(mean_w_all, 1e-12)
-    w_cand = w_bin[cand_db]
-    p_ihw = np.minimum(1.0, p_trans / np.maximum(w_cand, 1e-6))
+    active_cids = np.flatnonzero(n_tested_chr_dbin.sum(axis=1) > 0)
 
+    def _fit_pi_bins(tested_b: np.ndarray, exceed_b: np.ndarray) -> np.ndarray:
+        b_mid, b_rate, b_w = [], [], []
+        for b in range(n_dbins):
+            nt = int(tested_b[b])
+            if nt >= 20:
+                b_mid.append(float(bin_centers[b]))
+                b_rate.append(float(exceed_b[b]) / float(nt))
+                b_w.append(float(nt))
+        if len(b_mid) >= 2:
+            iso = IsotonicRegression(increasing=False, y_min=0.0, y_max=1.0, out_of_bounds="clip")
+            iso.fit(np.array(b_mid), np.array(b_rate), sample_weight=np.array(b_w))
+            r_all = iso.predict(bin_centers)
+        else:
+            r_all = np.full(n_dbins, float(exceed_b.sum()) / max(float(tested_b.sum()), 1.0))
+        # Exact binomial sampling-error adjustment above the 1% trans baseline (zero noise inflation on pure null!)
+        se_b = np.sqrt(0.01 * 0.99 / np.maximum(tested_b.astype(np.float64), 1.0))
+        return np.clip((r_all - 0.01 - 2.0 * se_b) / np.maximum(r_all, 0.01), 0.0, 0.99)
+
+    # Fit out-of-fold pi_bin^{(-c)} for each chromosome c so weights are independent of chrom c's p-values!
+    w_chr_dbin = np.ones((n_chroms, n_dbins), dtype=np.float64)
+    pi_chr_dbin = np.zeros((n_chroms, n_dbins), dtype=np.float64)
+    for c in active_cids:
+        if active_cids.size > 1:
+            t_oo = tot_tested_dbin - n_tested_chr_dbin[c]
+            e_oo = tot_exceed_dbin - n_exceed_chr_dbin[c]
+        else:
+            t_oo, e_oo = tot_tested_dbin, tot_exceed_dbin
+        pi_c = _fit_pi_bins(t_oo, e_oo)
+        pi_chr_dbin[c] = pi_c
+        raw_w = pi_c + 0.01
+        mw = float(np.sum(n_tested_chr_dbin[c] * raw_w)) / max(float(n_tested_chr_dbin[c].sum()), 1.0)
+        w_chr_dbin[c] = raw_w / max(mw, 1e-12)
+
+    pi_cis_d = pi_chr_dbin[cid_all, cand_db]
+    w_cand = w_chr_dbin[cid_all, cand_db]
+
+    # 6. Exact untrimmed cross-fitted distance-weighted BH across ALL n_total_cis_tested pairs
+    p_ihw = np.minimum(1.0, p_trans / np.maximum(w_cand, 1e-6))
     ord_p = np.argsort(p_ihw)
     ranks = np.arange(1, p_ihw.size + 1, dtype=np.float64)
     q_s = np.minimum(1.0, np.minimum.accumulate((p_ihw[ord_p] * float(n_total_cis_tested) / ranks)[::-1])[::-1])
@@ -360,8 +385,9 @@ def link_enhancers_to_genes(
     qvals[ord_p] = q_s
 
     sig = qvals <= alpha
-    # Calibrated link probability: non-zero strictly when empirical cis-over-trans excess & BH support it
-    p_link = np.where(sig, pi_cis_d * (1.0 - qvals), 0.0)
+    # Continuous monotone tail-area confidence (1 - qvalue): zero cliff at user alpha,
+    # never double-counts cis_prior (so significant distal links retain p_link >= 1 - alpha).
+    p_link = np.clip(1.0 - qvals, 0.0, 1.0)
 
     df = pd.DataFrame({
         "chrom": [dataset.chroms[int(c)] for c in el_cids[el_all]],
@@ -386,7 +412,7 @@ def to_nomos_prior(
     tfs: Optional[Sequence[str]] = None,
     genes: Optional[Sequence[str]] = None,
     min_p_bind: float = 0.05,
-    min_p_link: float = 0.05,
+    min_p_link: float = 0.95,
 ) -> pd.DataFrame:
     """Export calibrated dimensionless Noisy-OR TF x Gene prior matrix for nomos.Nomos().fit(..., prior=df)."""
     if tfs is None:

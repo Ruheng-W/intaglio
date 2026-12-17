@@ -7,14 +7,42 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+from scipy.optimize import minimize_scalar
+from scipy.special import gammaln
 
 from ._native import get_native_lib
-from .fragments import ChromatinDataset
+from .fragments import ChromatinDataset, read_chrom_shard
 
 
 _BASE_LUT = np.full(256, -1, dtype=np.int8)
 for _c, _v in [(b"A", 0), (b"a", 0), (b"C", 1), (b"c", 1), (b"G", 2), (b"g", 2), (b"T", 3), (b"t", 3)]:
     _BASE_LUT[_c[0]] = _v
+
+
+def _fit_gamma_poisson_eb_alpha(obs: np.ndarray, exp: np.ndarray, lo: float = 0.25, hi: float = 1000.0) -> float:
+    """Continuous 1D Empirical-Bayes Gamma-Poisson marginal-likelihood MLE for shrinkage pseudocount alpha.
+
+    Under obs_k | b_k ~ Poisson(exp_k * b_k), b_k ~ Gamma(alpha, alpha), marginal counts follow
+    NegativeBinomial(r=alpha, p=alpha/(alpha + exp_k)); maximizes exact log-marginal likelihood.
+    """
+    o = np.asarray(obs, dtype=np.float64).ravel()
+    e = np.asarray(exp, dtype=np.float64).ravel()
+    m = (e > 1e-12) & (o >= 0.0)
+    if int(m.sum()) < 4 or float(o[m].sum()) < 10.0:
+        return 10.0
+    om = o[m]
+    em = e[m]
+
+    def neg_mll(log_a: float) -> float:
+        a = float(np.exp(log_a))
+        ll = np.sum(
+            gammaln(om + a) - gammaln(a)
+            + a * np.log(a) - (om + a) * np.log(em + a)
+        )
+        return -float(ll)
+
+    res = minimize_scalar(neg_mll, bounds=(np.log(lo), np.log(hi)), method="bounded")
+    return float(np.exp(res.x)) if res.success and np.isfinite(res.x) else 10.0
 
 
 @dataclass
@@ -23,7 +51,6 @@ class Tn5BiasModel:
     k_core: int
     block_bp: int
     chroms: List[str]
-    # Per-chromosome raw counts (enables exact O(1) leave-one-chromosome-out subtraction!)
     obs_kmer_chr: Dict[str, np.ndarray]     # chrom -> (4^k,)
     bg_kmer_chr: Dict[str, np.ndarray]      # chrom -> (4^k,)
     obs_dinuc_chr: Dict[str, np.ndarray]    # chrom -> (20, 16)
@@ -32,11 +59,12 @@ class Tn5BiasModel:
     bg_kmer_tot: np.ndarray                 # (4^k,)
     obs_dinuc_tot: np.ndarray               # (20, 16)
     bg_dinuc_tot: np.ndarray                # (20, 16)
-    eb_prior_pseudo: float                  # Empirical-Bayes Stein shrinkage pseudocount (selected by CV)
-    dinuc_weight: float                     # Empirical blend weight for 21-bp flanking dinuc model [0, 1]
-    shift_L: int                            # Auto-detected cut shift (0 for 10x, +4 for unshifted BAM)
-    shift_R: int                            # Auto-detected cut shift (0 for 10x, -5 for unshifted BAM)
+    eb_prior_pseudo: float                  # Continuous EB Gamma-Poisson shrinkage for central k-mer
+    dinuc_weight: float                     # Continuous CV blend weight for 21-bp flanking dinuc [0, 1]
+    shift_L: int                            # Auto-detected left cut shift
+    shift_R: int                            # Auto-detected right cut shift
     _loco_cache: Dict[str, Tuple[np.ndarray, np.ndarray]]
+    eb_dinuc_pseudo: float = 10.0           # Continuous EB Gamma-Poisson shrinkage for flanking dinucs
 
     def get_loco_log_tables(self, holdout_chrom: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray]:
         """Return (log_kmer_table [4^k], log_dinuc_table [20, 16]) excluding holdout_chrom."""
@@ -53,28 +81,21 @@ class Tn5BiasModel:
             ok, bk = self.obs_kmer_tot, self.bg_kmer_tot
             od, bd = self.obs_dinuc_tot, self.bg_dinuc_tot
 
-        # Normalize global rates and apply Empirical-Bayes Gamma-Poisson shrinkage toward 1.0
         rate_k = (ok.sum() + 1e-12) / (bk.sum() + 1e-12)
         exp_k = bk * rate_k
         alpha_k = self.eb_prior_pseudo
-        # Posterior mean of relative cleavage propensity b_k = (ok + alpha) / (exp_k + alpha)
         log_kmer = np.log((ok + alpha_k) / (exp_k + alpha_k))
-        # Center to zero mean under background
         w_bg = bk / (bk.sum() + 1e-12)
         log_kmer -= float(np.sum(w_bg * log_kmer))
 
-        # 21-bp flanking dinucleotide residual (exclude central k_core positions to avoid double counting!)
         half_k = self.k_core // 2
-        # Positions in 20 dinucs: p=0 is (-10,-9), ..., p=9 is (-1,0), p=10 is (0,+1), ..., p=19 is (+9,+10)
         rate_d = (od.sum(axis=1, keepdims=True) + 1e-12) / (bd.sum(axis=1, keepdims=True) + 1e-12)
         exp_d = bd * rate_d
-        alpha_d = 10.0
+        alpha_d = self.eb_dinuc_pseudo
         log_dinuc = np.log((od + alpha_d) / (exp_d + alpha_d))
-        # Zero out central dinucs already modeled exactly by central k-mer
         c_lo = 10 - half_k
         c_hi = 10 + half_k
         log_dinuc[c_lo:c_hi, :] = 0.0
-        # Subtract per-position weighted mean
         wd = bd / (bd.sum(axis=1, keepdims=True) + 1e-12)
         log_dinuc -= np.sum(wd * log_dinuc, axis=1, keepdims=True)
         log_dinuc *= self.dinuc_weight
@@ -83,54 +104,122 @@ class Tn5BiasModel:
         self._loco_cache[key] = res
         return res
 
+    def score_chrom_track(
+        self,
+        seq_bytes: bytes,
+        span_starts: np.ndarray,
+        span_ends: np.ndarray,
+        holdout_chrom: Optional[str] = None,
+    ) -> np.ndarray:
+        """Compute leave-one-chr-out Tn5 propensity track b(x) ONCE per chromosome over merged scan spans."""
+        log_kmer, log_dinuc = self.get_loco_log_tables(holdout_chrom)
+        seq_len = len(seq_bytes)
+        track = np.ones(seq_len, dtype=np.float32)
+        if seq_len == 0 or len(span_starts) == 0:
+            return track
+
+        lib = get_native_lib()
+        if lib is not None and hasattr(lib, "intaglio_score_tn5_track_chrom"):
+            seq_u8 = np.frombuffer(seq_bytes, dtype=np.uint8)
+            ss = np.ascontiguousarray(span_starts, dtype=np.int64)
+            se = np.ascontiguousarray(span_ends, dtype=np.int64)
+            lk = np.ascontiguousarray(log_kmer, dtype=np.float32)
+            ld = np.ascontiguousarray(log_dinuc, dtype=np.float32) if self.dinuc_weight > 0.0 else None
+            ld_ptr = ld.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if ld is not None else ctypes.POINTER(ctypes.c_float)()
+            lib.intaglio_score_tn5_track_chrom(
+                seq_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_int64(seq_len),
+                ss.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                se.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                ctypes.c_int32(ss.size),
+                lk.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ld_ptr,
+                ctypes.c_int32(self.k_core),
+                track.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+            return track
+
+        # Clean vectorized NumPy fallback
+        seq_arr = _BASE_LUT[np.frombuffer(seq_bytes, dtype=np.uint8)]
+        half_k = self.k_core // 2
+        for s0, e0 in zip(span_starts, span_ends):
+            s = max(10, int(s0))
+            e = min(seq_len - 10, int(e0))
+            if e <= s:
+                continue
+            L = e - s
+            kcode = np.zeros(L, dtype=np.int32)
+            valid = np.ones(L, dtype=bool)
+            for j in range(self.k_core):
+                b = seq_arr[s - half_k + j : e - half_k + j]
+                valid &= (b >= 0)
+                kcode = (kcode << 2) | np.maximum(b, 0)
+            lb = np.where(valid, log_kmer[kcode], 0.0).astype(np.float32)
+            if self.dinuc_weight > 0.0:
+                for p in range(20):
+                    if np.all(log_dinuc[p] == 0.0):
+                        continue
+                    b0 = seq_arr[s - 10 + p : e - 10 + p]
+                    b1 = seq_arr[s - 9 + p : e - 9 + p]
+                    vd = (b0 >= 0) & (b1 >= 0)
+                    dn = (np.maximum(b0, 0) << 2) | np.maximum(b1, 0)
+                    lb += np.where(vd, log_dinuc[p][dn], 0.0)
+            track[s:e] = np.exp(np.clip(lb, -6.0, 6.0))
+        return track
+
     def score_sequence_windows(
         self,
         seq_bytes: bytes,
         centers: np.ndarray,
         half_window: int,
         holdout_chrom: Optional[str] = None,
+        precomputed_track: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Compute exact leave-one-chr-out Tn5 cleavage propensity b(x) over [c - R, c + R] for all sites."""
+        """Compute leave-one-chr-out Tn5 cleavage propensity b(x) over [c - R, c + R] for all sites."""
+        win_len = 2 * half_window + 1
+        n_sites = len(centers)
+        if n_sites == 0:
+            return np.ones((0, win_len), dtype=np.float32)
+
+        if precomputed_track is not None:
+            seq_len = precomputed_track.size
+            offsets = np.arange(-half_window, half_window + 1, dtype=np.int64)
+            pos = centers[:, None].astype(np.int64) + offsets[None, :]
+            in_b = (pos >= 0) & (pos < seq_len)
+            return np.where(in_b, precomputed_track[np.clip(pos, 0, max(seq_len - 1, 0))], 1.0).astype(np.float32)
+
         log_kmer, log_dinuc = self.get_loco_log_tables(holdout_chrom)
         seq_arr = _BASE_LUT[np.frombuffer(seq_bytes, dtype=np.uint8)]
         seq_len = seq_arr.size
-        n_sites = len(centers)
-        win_len = 2 * half_window + 1
         out = np.ones((n_sites, win_len), dtype=np.float32)
 
         half_k = self.k_core // 2
         pad = 10
-        ext_len = win_len + 2 * pad
-        # Vectorized gather of sequence slices [n_sites, win_len + 20]
         offsets = np.arange(-half_window - pad, half_window + pad + 1, dtype=np.int64)
         pos = centers[:, None].astype(np.int64) + offsets[None, :]
         in_bounds = (pos >= 0) & (pos < seq_len)
         pos_clip = np.clip(pos, 0, max(seq_len - 1, 0))
-        bases = np.where(in_bounds, seq_arr[pos_clip], -1)  # (n_sites, ext_len)
+        bases = np.where(in_bounds, seq_arr[pos_clip], -1)
 
-        # Central k-mer code at every window offset d in [0, win_len)
-        # Window position d corresponds to column (d + pad) in `bases`
         kcode = np.zeros((n_sites, win_len), dtype=np.int32)
         valid_k = np.ones((n_sites, win_len), dtype=bool)
         for j in range(self.k_core):
             col0 = pad - half_k + j
-            b = bases[:, col0:col0 + win_len]
+            b = bases[:, col0 : col0 + win_len]
             valid_k &= (b >= 0)
             kcode = (kcode << 2) | np.maximum(b, 0)
         log_b = np.where(valid_k, log_kmer[kcode], 0.0).astype(np.float32)
 
-        # Add flanking 21-bp dinucleotide contributions
         if self.dinuc_weight > 0.0:
             for p in range(20):
                 if np.all(log_dinuc[p] == 0.0):
                     continue
-                b0 = bases[:, p:p + win_len]
-                b1 = bases[:, p + 1:p + 1 + win_len]
+                b0 = bases[:, p : p + win_len]
+                b1 = bases[:, p + 1 : p + 1 + win_len]
                 vd = (b0 >= 0) & (b1 >= 0)
                 dn = (np.maximum(b0, 0) << 2) | np.maximum(b1, 0)
                 log_b += np.where(vd, log_dinuc[p][dn], 0.0)
 
-        # Clip extreme numerical log-propensity only at +/- 6 (~400x) and exponentiate
         np.exp(np.clip(log_b, -6.0, 6.0), out=out)
         return out
 
@@ -138,60 +227,105 @@ class Tn5BiasModel:
 def _detect_tn5_cut_shifts(
     dataset: ChromatinDataset,
     fa,
+    max_shift: int = 6,
 ) -> Tuple[int, int]:
-    """Auto-detect exact Tn5 cut-site convention: (0, 0) for pre-shifted 10x fragments vs (+4, -5) for raw BAM.
+    """Auto-detect arbitrary Tn5 cut-site shift convention (sL, sR) via palindromic KL + reverse-complement symmetry.
 
-    Measures the empirical 9-bp central Tn5 homodimer palindrome KL divergence [-4..+4] above local flanking
-    base composition [-8,-7,+7,+8]. Zero user flag, zero guesswork!
+    Scans offsets in [-max_shift, +max_shift] independently on left and right fragment ends across up to
+    4 chromosomes, finding the exact pair where the 9-bp central Tn5 homodimer motif is centered and
+    left-cut base composition matches reverse-complemented right-cut composition.
     """
-    best_shift = (0, 0)
-    best_kl = -1.0
+    n_chroms = len(dataset.chroms)
+    # Accumulate base counts around raw start (L) and raw end (R) at offsets [-15..+15]
+    W_ext = 31
+    half_ext = 15
+    cnt_L = np.zeros((W_ext, 4), dtype=np.float64)
+    cnt_R = np.zeros((W_ext, 4), dtype=np.float64)
+    n_used_chr = 0
+
     for cid, cname in enumerate(dataset.chroms):
-        sfile = Path(dataset.shard_dir) / f"chr_{cid}.bin"
-        if not sfile.exists() or sfile.stat().st_size == 0 or cname not in fa:
+        if cname not in fa:
             continue
-        frags = np.fromfile(sfile, dtype=np.int32).reshape(-1, 3)
+        frags = read_chrom_shard(dataset.shard_dir, cid, n_chroms, memmap=True)
         if frags.shape[0] < 200:
             continue
         clen = int(dataset.chrom_lengths[cname])
         seq_b = _BASE_LUT[np.frombuffer(str(fa[cname][:clen]).encode("ascii"), dtype=np.uint8)]
-        # Sample up to 100k fragments deterministically for <0.1s auto-detection
-        step = max(1, frags.shape[0] // 100000)
-        f_sub = frags[::step]
-        for sL, sR in ((0, 0), (0, -1), (4, -5)):
-            cuts = np.concatenate([f_sub[:, 0] + sL, f_sub[:, 1] + sR])
-            cuts = cuts[(cuts >= 12) & (cuts < clen - 12)]
-            if cuts.size < 200:
+        step = max(1, frags.shape[0] // 50000)
+        f_sub = np.asarray(frags[::step], dtype=np.int64)
+        offs = np.arange(-half_ext, half_ext + 1, dtype=np.int64)
+
+        for col_i, acc in ((0, cnt_L), (1, cnt_R)):
+            c = f_sub[:, col_i]
+            c = c[(c >= half_ext + 2) & (c < clen - half_ext - 2)]
+            if c.size < 200:
                 continue
-            pos = cuts[:, None] + np.arange(-8, 9)[None, :]
-            B = seq_b[pos]
-            fl = B[:, [0, 1, 15, 16]]
-            fl_v = fl[fl >= 0]
-            if fl_v.size < 100:
-                continue
-            bg = np.bincount(fl_v, minlength=4).astype(np.float64) + 1.0
-            bg /= bg.sum()
-            # Central 9-bp Tn5 homodimer footprint [-4..+4] corresponds to columns 4..12
-            kl_center = 0.0
-            for j in range(4, 13):
+            B = seq_b[c[:, None] + offs[None, :]]
+            for j in range(W_ext):
                 col = B[:, j]
                 col = col[col >= 0]
                 if col.size > 0:
-                    p = (np.bincount(col, minlength=4).astype(np.float64) + 1.0) / (col.size + 4.0)
-                    kl_center += float(np.sum(p * np.log2(p / bg)))
-            if kl_center > best_kl:
-                best_kl = kl_center
-                best_shift = (sL, sR)
-        break
-    return best_shift
+                    acc[j] += np.bincount(col, minlength=4)
+        n_used_chr += 1
+        if n_used_chr >= 4:
+            break
+
+    if cnt_L.sum() < 400 or cnt_R.sum() < 400:
+        return (0, 0)
+
+    p_L = (cnt_L + 1.0) / (cnt_L.sum(axis=1, keepdims=True) + 4.0)
+    p_R = (cnt_R + 1.0) / (cnt_R.sum(axis=1, keepdims=True) + 4.0)
+    # Local flanking background from outer edges [-15,-14,+14,+15]
+    bg = (cnt_L[[0, 1, -2, -1]].sum(axis=0) + cnt_R[[0, 1, -2, -1]].sum(axis=0) + 1.0)
+    bg /= bg.sum()
+
+    # For candidate shift s in [-max_shift, +max_shift], central 9-bp window around cut is [s-4 .. s+4]
+    # Find sL maximizing central 9-bp KL on left cuts, and sR maximizing central 9-bp KL + revcomp symmetry!
+    kl_L_pos = np.sum(p_L * np.log2(p_L / bg[None, :]), axis=1)
+    kl_R_pos = np.sum(p_R * np.log2(p_R / bg[None, :]), axis=1)
+
+    best_score = -1e30
+    best_pair = (0, 0)
+    for sL in range(-max_shift, max_shift + 1):
+        iL0 = half_ext + sL - 4
+        iL1 = half_ext + sL + 5
+        pL_win = p_L[iL0:iL1]
+        kl_l = float(kl_L_pos[iL0:iL1].sum())
+        for sR in range(-max_shift, max_shift + 1):
+            iR0 = half_ext + sR - 4
+            iR1 = half_ext + sR + 5
+            pR_win = p_R[iR0:iR1]
+            # Reverse complement of right window: reverse position order & complement A<->T (0<->3), C<->G (1<->2)
+            pR_rc = pR_win[::-1, [3, 2, 1, 0]]
+            kl_r = float(kl_R_pos[iR0:iR1].sum())
+            # Jensen-Shannon divergence between pL_win and pR_rc (0 = exact palindrome symmetry!)
+            m_mix = 0.5 * (pL_win + pR_rc)
+            js_sym = 0.5 * float(np.sum(pL_win * np.log2(pL_win / m_mix) + pR_rc * np.log2(pR_rc / m_mix)))
+            # Combined score: high central 9-bp information content minus palindromic asymmetry penalty
+            score = 0.5 * (kl_l + kl_r) - js_sym
+            if score > best_score:
+                best_score = score
+                best_pair = (sL, sR)
+
+    # Exact chi2_27 5-sigma null KL guard: (27 + 5*sqrt(54)) / (2 * N_cuts * ln 2) ~= 46 / N_cuts
+    n_eff = max(float(cnt_L[half_ext].sum()), float(cnt_R[half_ext].sum()), 1.0)
+    kl_null_thr = (27.0 + 5.0 * np.sqrt(54.0)) / (2.0 * n_eff * np.log(2.0))
+    max_kl_9 = max(
+        float(np.max([kl_L_pos[half_ext + s - 4 : half_ext + s + 5].sum() for s in range(-max_shift, max_shift + 1)])),
+        float(np.max([kl_R_pos[half_ext + s - 4 : half_ext + s + 5].sum() for s in range(-max_shift, max_shift + 1)])),
+    )
+    if max_kl_9 < kl_null_thr:
+        return (0, 0)
+    return best_pair
 
 
 def fit_tn5_bias_model(
     dataset: ChromatinDataset,
     fasta_path: Optional[str | Path] = None,
     k_candidates: Tuple[int, ...] = (6, 8),
+    max_frags_per_chrom: int = 5_000_000,
 ) -> Tn5BiasModel:
-    """Fit leave-one-chromosome-out block-conditioned palindromic Tn5 bias model with CV-selected k & shrinkage."""
+    """Fit leave-one-chromosome-out Tn5 bias with all-chrom CV & continuous Gamma-Poisson EB shrinkage."""
     lib = get_native_lib()
     fa_path = fasta_path or dataset.fasta_path
     if lib is None or dataset.shard_dir is None or fa_path is None:
@@ -202,23 +336,23 @@ def fit_tn5_bias_model(
     block_bp = int(dataset.physics.nuc_repeat_bp)
     shift_L, shift_R = _detect_tn5_cut_shifts(dataset, fa)
 
-    # First evaluate k_candidates on cross-chromosome held-out Poisson deviance to pick k* & alpha* cleanly!
-    # For speed, accumulate k=6 and k=8 in parallel across chromosomes (k=8 subsumes k=6 marginal!).
     k_max = max(k_candidates)
     n_kmax = 1 << (2 * k_max)
+    n_chroms = len(dataset.chroms)
     obs_k_chr: Dict[str, np.ndarray] = {}
     bg_k_chr: Dict[str, np.ndarray] = {}
     obs_d_chr: Dict[str, np.ndarray] = {}
     bg_d_chr: Dict[str, np.ndarray] = {}
 
     for cid, cname in enumerate(dataset.chroms):
-        sfile = Path(dataset.shard_dir) / f"chr_{cid}.bin"
-        if not sfile.exists() or sfile.stat().st_size == 0 or cname not in fa:
+        if cname not in fa:
             continue
-        raw = np.fromfile(sfile, dtype=np.int32)
-        if raw.size == 0:
+        frags_mm = read_chrom_shard(dataset.shard_dir, cid, n_chroms, memmap=True)
+        if frags_mm.shape[0] == 0:
             continue
-        frags = raw.reshape(-1, 3)
+        # Deterministic strided cap at 5M frags/chrom keeps peak RAM <200 MB even on 1M-cell chr1 (850M frags!)
+        step = max(1, frags_mm.shape[0] // max_frags_per_chrom)
+        frags = np.ascontiguousarray(frags_mm[::step], dtype=np.int32)
         clen = int(dataset.chrom_lengths[cname])
         seq_bytes = str(fa[cname][:clen]).encode("ascii")
         seq_arr = np.frombuffer(seq_bytes, dtype=np.uint8)
@@ -256,25 +390,19 @@ def fit_tn5_bias_model(
     od_tot = sum(obs_d_chr.values())
     bd_tot = sum(bg_d_chr.values())
 
-    # Marginalize 8-mer -> 6-mer cleanly (strip 1 outer base on each side!) for zero-cost CV comparison
     def marginalize_8_to_6(arr8: np.ndarray) -> np.ndarray:
-        # 8-mer bits: [b0 (2b)][central 6-mer (12b)][b7 (2b)]
         return arr8.reshape(4, 4096, 4).sum(axis=(0, 2))
 
-    # Cross-chromosome held-out conditional log-likelihood selection of (k*, alpha*)
+    # All-chromosome LOCO CV with continuous Gamma-Poisson EB shrinkage (zero 5-pt alpha grid!)
     best_ll = -1e30
     best_k = k_max
-    best_alpha = 5.0
-    cv_chroms = chroms_fit[: min(4, len(chroms_fit))] if len(chroms_fit) > 1 else chroms_fit
-
+    best_alpha = 10.0
     idx_max = np.arange(1 << (2 * k_max), dtype=np.int32)
     core6_of_8 = (idx_max >> 2) & 0xFFF if k_max == 8 else idx_max
+
     for k_cand in k_candidates:
         if k_cand == k_max:
-            ok_c_map = obs_k_chr
-            bk_c_map = bg_k_chr
-            ok_t = ok_tot
-            bk_t = bk_tot
+            ok_c_map, bk_c_map, ok_t, bk_t = obs_k_chr, bg_k_chr, ok_tot, bk_tot
         elif k_cand == 6 and k_max == 8:
             ok_c_map = {c: marginalize_8_to_6(obs_k_chr[c]) for c in chroms_fit}
             bk_c_map = {c: marginalize_8_to_6(bg_k_chr[c]) for c in chroms_fit}
@@ -283,28 +411,28 @@ def fit_tn5_bias_model(
         else:
             continue
 
-        for alpha in (1.0, 3.0, 10.0, 30.0, 100.0):
-            ll = 0.0
-            for c in cv_chroms:
-                if len(chroms_fit) > 1:
-                    ok_tr = np.maximum(0.0, ok_t - ok_c_map[c])
-                    bk_tr = np.maximum(0.0, bk_t - bk_c_map[c])
-                else:
-                    ok_tr, bk_tr = ok_t, bk_t
-                rate = (ok_tr.sum() + 1e-12) / (bk_tr.sum() + 1e-12)
-                b_hat = (ok_tr + alpha) / (bk_tr * rate + alpha)
-                # Score EVERY k_cand on IDENTICAL k_max-mer categories for valid cross-k likelihood comparison
-                b_eval = b_hat[core6_of_8] if (k_cand == 6 and k_max == 8) else b_hat
-                ok_te = obs_k_chr[c]
-                bk_te = bg_k_chr[c]
-                denom = float(np.sum(bk_te * b_eval)) + 1e-12
-                p_te = (bk_te * b_eval) / denom
-                m = ok_te > 0
-                ll += float(np.sum(ok_te[m] * np.log(np.maximum(p_te[m], 1e-15))))
-            if ll > best_ll:
-                best_ll = ll
-                best_k = k_cand
-                best_alpha = alpha
+        rate_all = (ok_t.sum() + 1e-12) / (bk_t.sum() + 1e-12)
+        alpha_eb = _fit_gamma_poisson_eb_alpha(ok_t, bk_t * rate_all)
+        ll = 0.0
+        for c in chroms_fit:
+            if len(chroms_fit) > 1:
+                ok_tr = np.maximum(0.0, ok_t - ok_c_map[c])
+                bk_tr = np.maximum(0.0, bk_t - bk_c_map[c])
+            else:
+                ok_tr, bk_tr = ok_t, bk_t
+            rate = (ok_tr.sum() + 1e-12) / (bk_tr.sum() + 1e-12)
+            b_hat = (ok_tr + alpha_eb) / (bk_tr * rate + alpha_eb)
+            b_eval = b_hat[core6_of_8] if (k_cand == 6 and k_max == 8) else b_hat
+            ok_te = obs_k_chr[c]
+            bk_te = bg_k_chr[c]
+            denom = float(np.sum(bk_te * b_eval)) + 1e-12
+            p_te = (bk_te * b_eval) / denom
+            m = ok_te > 0
+            ll += float(np.sum(ok_te[m] * np.log(np.maximum(p_te[m], 1e-15))))
+        if ll > best_ll:
+            best_ll = ll
+            best_k = k_cand
+            best_alpha = alpha_eb
 
     if best_k == 6 and k_max == 8:
         obs_k_chr = {c: marginalize_8_to_6(obs_k_chr[c]) for c in chroms_fit}
@@ -312,28 +440,37 @@ def fit_tn5_bias_model(
         ok_tot = marginalize_8_to_6(ok_tot)
         bk_tot = marginalize_8_to_6(bk_tot)
 
-    # Held-out chromosome cross-validation for flanking dinucleotide blend weight
-    best_dw, best_dll = 0.0, -1e30
-    for dw_cand in (0.0, 0.25, 0.5, 0.75, 1.0):
+    # Continuous Gamma-Poisson EB shrinkage for flanking dinucleotides (replaces fixed alpha_d = 10.0!)
+    hk = best_k // 2
+    flank_mask = np.ones(20, dtype=bool)
+    flank_mask[max(0, 10 - hk) : min(20, 10 + hk)] = False
+    rate_d_all = (od_tot.sum(axis=1, keepdims=True) + 1e-12) / (bd_tot.sum(axis=1, keepdims=True) + 1e-12)
+    alpha_d_eb = _fit_gamma_poisson_eb_alpha(od_tot[flank_mask], (bd_tot * rate_d_all)[flank_mask])
+
+    # Continuous 1D all-chromosome LOCO CV for dinuc_weight in [0, 1]
+    ld_tr_by_c = {}
+    for c in chroms_fit:
+        if len(chroms_fit) > 1:
+            od_tr = np.maximum(0.0, od_tot - obs_d_chr[c])
+            bd_tr = np.maximum(0.0, bd_tot - bg_d_chr[c])
+        else:
+            od_tr, bd_tr = od_tot, bd_tot
+        rate_d = (od_tr.sum(axis=1, keepdims=True) + 1e-12) / (bd_tr.sum(axis=1, keepdims=True) + 1e-12)
+        ld_tr = np.log((od_tr + alpha_d_eb) / (bd_tr * rate_d + alpha_d_eb))
+        ld_tr[max(0, 10 - hk) : min(20, 10 + hk), :] = 0.0
+        ld_tr_by_c[c] = ld_tr
+
+    def neg_dinuc_cv(dw: float) -> float:
         dll = 0.0
-        for c in cv_chroms:
-            if len(chroms_fit) > 1:
-                od_tr = np.maximum(0.0, od_tot - obs_d_chr[c])
-                bd_tr = np.maximum(0.0, bd_tot - bg_d_chr[c])
-            else:
-                od_tr, bd_tr = od_tot, bd_tot
-            rate_d = (od_tr.sum(axis=1, keepdims=True) + 1e-12) / (bd_tr.sum(axis=1, keepdims=True) + 1e-12)
-            ld_tr = np.log((od_tr + 10.0) / (bd_tr * rate_d + 10.0))
-            hk = best_k // 2
-            ld_tr[max(0, 10 - hk) : min(20, 10 + hk), :] = 0.0
-            pred_d = bg_d_chr[c] * np.exp(dw_cand * ld_tr)
+        for c in chroms_fit:
+            pred_d = bg_d_chr[c] * np.exp(dw * ld_tr_by_c[c])
             pred_d /= np.maximum(pred_d.sum(axis=1, keepdims=True), 1e-12)
             m = obs_d_chr[c] > 0
             dll += float(np.sum(obs_d_chr[c][m] * np.log(np.maximum(pred_d[m], 1e-15))))
-        if dll > best_dll:
-            best_dll = dll
-            best_dw = dw_cand
-    dinuc_weight = float(best_dw)
+        return -dll
+
+    res_dw = minimize_scalar(neg_dinuc_cv, bounds=(0.0, 1.0), method="bounded")
+    dinuc_weight = float(np.clip(res_dw.x, 0.0, 1.0)) if res_dw.success and np.isfinite(res_dw.x) else 0.0
 
     return Tn5BiasModel(
         k_core=best_k,
@@ -352,6 +489,7 @@ def fit_tn5_bias_model(
         shift_L=shift_L,
         shift_R=shift_R,
         _loco_cache={},
+        eb_dinuc_pseudo=alpha_d_eb,
     )
 
 
@@ -363,11 +501,7 @@ def _stieltjes_deg2_basis(
     weights: np.ndarray,
     clip_bounds: Optional[Tuple[float, float]] = None,
 ) -> Tuple[np.ndarray, Tuple[float, ...]]:
-    """Construct exact weight-orthonormal Stieltjes degree-3 polynomials [Q1(g), Q2(g), Q3(g)] with Cov_w(Q) = I_3.
-
-    Exact Gram-Schmidt orthogonalization wrt empirical background GC mass guarantees condition number == 1.000
-    (zero collinearity blowup!), while [q01, q99] clamping prevents 0%-GC NNN bins from overflowing exp(eta.Q).
-    """
+    """Construct weight-orthonormal Stieltjes degree-3 polynomials [Q1(g), Q2(g), Q3(g)] with Cov_w(Q) = I_3."""
     g = np.asarray(gc, dtype=np.float64)
     w = np.maximum(np.asarray(weights, dtype=np.float64), 0.0)
     w_sum = float(w.sum())
@@ -408,7 +542,7 @@ def _stieltjes_deg2_basis(
 
 
 def _eval_stieltjes_deg2(gc: np.ndarray, params: Tuple[float, ...]) -> np.ndarray:
-    """Evaluate frozen Stieltjes degree-3 orthonormal polynomials on any GC array (bit-exact zero drift!)."""
+    """Evaluate frozen Stieltjes degree-3 orthonormal polynomials on any GC array."""
     g_lo, g_hi, mu1, s1, c20, c21, s2, c30, c31, c32, s3 = params
     gc_c = np.clip(np.asarray(gc, dtype=np.float64), g_lo, g_hi)
     q1 = (gc_c - mu1) / s1 if s1 > 1e-5 else np.zeros_like(gc_c)
@@ -423,7 +557,7 @@ def _build_gc_partition(
     leaf_mass: np.ndarray,
     n_bins: int = GC_BINS,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[float, ...]]:
-    """Build strictly-non-negative partition-of-unity GC bins with EXACT Stieltjes degree-3 moments."""
+    """Build strictly-non-negative partition-of-unity GC bins with Stieltjes degree-3 moments."""
     gc = np.asarray(leaf_gc, dtype=np.float64)
     w = np.maximum(np.asarray(leaf_mass, dtype=np.float64), 0.0)
     Q, params = _stieltjes_deg2_basis(gc, w)
@@ -465,7 +599,7 @@ def _solve_exp_family_gc_mle(
     apply_js_shrinkage: bool = True,
     n_newton: int = 10,
 ) -> np.ndarray:
-    """Exact strictly-convex 3D Newton-Raphson MLE for Stieltjes orthonormal GC tilt eta in R^3."""
+    """Strictly-convex 3D Newton-Raphson MLE for Stieltjes orthonormal GC tilt eta in R^3."""
     n_cells = cell_mean_Q.shape[0]
     B = hist_w.size
     D = hist_Q.shape[1]
@@ -532,7 +666,7 @@ def fit_cell_gc_tilts(
     dataset: ChromatinDataset,
     use_huber_background: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Tuple[float, ...]]:
-    """Fit exact per-cell Empirical-Bayes Stieltjes orthonormal degree-3 GC tilts eta_i in R^3."""
+    """Zero-copy per-cell Empirical-Bayes Stieltjes orthonormal degree-3 GC tilts eta_i in R^3."""
     n_cells = dataset.X_leaf.shape[0]
     gc = dataset.leaf_gc.astype(np.float64)
     col_tot = np.asarray(dataset.X_leaf.sum(axis=0)).ravel().astype(np.float64)
@@ -551,9 +685,10 @@ def fit_cell_gc_tilts(
         eta = np.zeros((n_cells, 3), dtype=np.float64)
     else:
         Q = _eval_stieltjes_deg2(gc, st_params)
-        X_bg = dataset.X_leaf.multiply(bg_leaf_w.astype(np.float32))
-        n_bg = np.asarray(X_bg.sum(axis=1)).ravel().astype(np.float64)
-        cell_Q = np.asarray(X_bg @ Q, dtype=np.float64)
+        # Zero-copy weighted projections: X @ (w * Q) instead of X.multiply(w) @ Q!
+        w_f = bg_leaf_w.astype(np.float64)
+        n_bg = np.asarray(dataset.X_leaf @ w_f).ravel().astype(np.float64)
+        cell_Q = np.asarray(dataset.X_leaf @ (w_f[:, None] * Q), dtype=np.float64)
         cell_mean = cell_Q / np.maximum(n_bg[:, None], 1.0)
         eta = _solve_exp_family_gc_mle(cell_mean, n_bg, hist_w, hist_Q, apply_js_shrinkage=True)
 

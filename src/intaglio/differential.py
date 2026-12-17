@@ -1,4 +1,4 @@
-"""Continuous multi-scale peak-free differential accessibility (Rivera-Walther Binomial GLR + exact mirror-knockoff FDR)."""
+"""Continuous multi-scale peak-free differential accessibility and one-sample accessible-element calling."""
 from __future__ import annotations
 
 import ctypes
@@ -7,9 +7,11 @@ from typing import Optional, Tuple
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+from scipy.stats import norm
 
 from ._native import get_native_lib
 from .fragments import ChromatinDataset
+from .store import CompactChromatinStore
 from .tn5_bias import GC_BINS, _build_gc_partition, _eval_stieltjes_deg2
 
 
@@ -42,14 +44,19 @@ def _run_rw_scan_1d(
     min_w_bins: int,
     max_w_bins: int,
     screen_thresh: float = 0.0,
-    max_out: int = 5000,
+    max_out: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Run Rivera-Walther sparse continuous interval scan with Dumbgen-Spokoiny scale calibration."""
+    """Run Rivera-Walther sparse continuous interval scan with Dumbgen-Spokoiny scale calibration.
+
+    When `max_out=None`, sizes the output buffer dynamically (up to 262,144 intervals/chrom) so dense contrasts are never silently truncated.
+    """
     n_bins = pref_A.size - 1
     if n_bins < min_w_bins:
         e_i = np.zeros(0, dtype=np.int32)
         e_f = np.zeros(0, dtype=np.float64)
         return e_i, e_i, e_f, e_f
+
+    cap_out = int(max_out) if max_out is not None else max(8192, min(n_bins // max(1, min_w_bins) + 1, 262144))
 
     lib = get_native_lib()
     if lib is not None:
@@ -57,10 +64,10 @@ def _run_rw_scan_1d(
         pAB = np.ascontiguousarray(pref_AB, dtype=np.float64)
         pEA = np.ascontiguousarray(pref_EA, dtype=np.float64)
         pEAB = np.ascontiguousarray(pref_EAB, dtype=np.float64)
-        out_s = np.empty(max_out, dtype=np.int32)
-        out_e = np.empty(max_out, dtype=np.int32)
-        out_t = np.empty(max_out, dtype=np.float64)
-        out_z = np.empty(max_out, dtype=np.float64)
+        out_s = np.empty(cap_out, dtype=np.int32)
+        out_e = np.empty(cap_out, dtype=np.int32)
+        out_t = np.empty(cap_out, dtype=np.float64)
+        out_z = np.empty(cap_out, dtype=np.float64)
         n_hit = lib.intaglio_rivera_walther_scan(
             pA.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             pAB.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
@@ -72,7 +79,7 @@ def _run_rw_scan_1d(
             ctypes.c_int32(min_w_bins),
             ctypes.c_int32(max_w_bins),
             ctypes.c_double(screen_thresh),
-            ctypes.c_int32(max_out),
+            ctypes.c_int32(cap_out),
             out_s.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             out_e.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             out_t.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
@@ -80,7 +87,6 @@ def _run_rw_scan_1d(
         )
         return out_s[:n_hit], out_e[:n_hit], out_t[:n_hit], out_z[:n_hit]
 
-    # Pure-NumPy fallback matching C++20 llround & tie-breaking identically
     cands = []
     w = max(1, min_w_bins)
     max_w = min(max_w_bins, n_bins)
@@ -102,14 +108,13 @@ def _run_rw_scan_1d(
             hit = np.where(z_v >= 0.0, t_v >= screen_thresh, (-t_v) >= screen_thresh)
             for sv, ev, tv, zv in zip(s_v[hit], e_v[hit], t_v[hit], z_v[hit]):
                 cands.append((int(sv), int(ev), float(tv), float(zv)))
-        # Match C++ std::llround(w * 1.25) (half-away-from-zero, not Python banker's rounding!)
         nw = int(np.floor(w * 1.25 + 0.5))
         w = max(w + 1, nw)
 
     cands.sort(key=lambda x: (-abs(x[2]), x[0], x[1]))
     kept = []
     for s, e, t_ms, gz in cands:
-        if len(kept) >= max_out:
+        if len(kept) >= cap_out:
             break
         if any(s < ke and ks < e for ks, ke, _, _ in kept):
             continue
@@ -127,14 +132,14 @@ def _run_rw_scan_1d(
     )
 
 
-def _pooled_knockoff_qvalues(
+def _pooled_permutation_qvalues(
     obs_abs_scores: np.ndarray,
     null_abs_scores: np.ndarray,
     n_mirrors: int,
 ) -> np.ndarray:
-    """Exact Barber-Candes pooled mirror-knockoff q-values with +1 finite-sample pseudo-count:
+    """Pooled label-permutation q-values with +1 finite-sample pseudo-count:
       FDP_hat(t) = (1 + sum_{m=1}^M #{null_m >= t}) / (M * max(1, #{obs >= t})).
-    Guarantees global-null FWER <= 1 / (M + 1) (<= 0.05 for M >= 19) and exact FDR control under alternatives!
+    Controls permutation-calibrated FDR with finite-sample +1 numerator.
     """
     n_obs = obs_abs_scores.size
     if n_obs == 0:
@@ -143,7 +148,6 @@ def _pooled_knockoff_qvalues(
     ord_o = np.argsort(obs_abs_scores)[::-1]
     s_o = obs_abs_scores[ord_o]
     s_n = np.sort(null_abs_scores)
-    # Count total null scores >= s_o[r] across all M mirrors
     idx_n = np.searchsorted(s_n, s_o, side="left")
     v_sum = (s_n.size - idx_n).astype(np.float64)
     ranks = np.arange(1, n_obs + 1, dtype=np.float64)
@@ -152,6 +156,10 @@ def _pooled_knockoff_qvalues(
     q_out = np.empty(n_obs, dtype=np.float64)
     q_out[ord_o] = q_sorted
     return q_out
+
+
+# Backward-compatible alias
+_pooled_knockoff_qvalues = _pooled_permutation_qvalues
 
 
 def _fit_conditional_gc_p0(
@@ -199,25 +207,25 @@ def differential_accessibility(
     group_b: Optional[np.ndarray] = None,
     donor_labels: Optional[np.ndarray] = None,
     alpha: float = 0.05,
-    n_mirrors: int = 20,
+    n_mirrors: Optional[int] = None,
     min_width_bp: Optional[int] = None,
-    max_width_bp: int = 65536,
+    max_width_bp: Optional[int] = None,
     seed: int = 0,
 ) -> pd.DataFrame:
     """Two-stage continuous multi-scale peak-free differential accessibility.
 
-    Stage 1: Continuous Rivera-Walther exact signed Binomial-GLR scan with Dumbgen-Spokoiny
-             scale calibration over active fragment midpoints (or leaf bins).
-    Stage 2: Vectorized cell- or donor-level sandwich dispersion verification (supporting both
-             paired within-donor and nested case-control donor designs!) and exact pooled
-             Barber-Candes +1 mirror-knockoff FDR calibration.
+    - Zero-copy CSR group sums (`indicator @ X_leaf`) & batched sparse Stage-2 interval projection
+      (eliminates 450 GB full-matrix CSC copies at 1M cells!).
+    - Derives `n_mirrors = max(20, ceil(1 / alpha) - 1)` automatically when `n_mirrors=None`.
+    - Scans Rivera-Walther ladder up to full chromosome length when `max_width_bp=None` (broad-mark safe!).
     """
     cols_out = [
         "chrom", "start", "end", "width_bp", "log2fc",
         "counts_a", "counts_b", "score", "z_sandwich", "qvalue", "significant",
     ]
-    X_csr = dataset.X_leaf.tocsr().astype(np.float32)
-    n_cells, n_leaves = X_csr.shape
+    X_in = dataset.X_leaf
+    is_store = isinstance(X_in, CompactChromatinStore)
+    n_cells, n_leaves = X_in.shape
 
     mask_a = np.asarray(group_a, dtype=bool).ravel()
     if mask_a.size != n_cells:
@@ -229,8 +237,11 @@ def differential_accessibility(
     if idx_a.size < 2 or idx_b.size < 2:
         return pd.DataFrame(columns=cols_out)
 
-    n_frag = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64)
-    col_tot = np.asarray(X_csr.sum(axis=0)).ravel().astype(np.float64)
+    # Derive permutation mirror count directly from requested alpha
+    eff_mirrors = int(n_mirrors) if n_mirrors is not None else max(20, int(np.ceil(1.0 / max(float(alpha), 1e-4))) - 1)
+
+    n_frag = np.asarray(X_in.sum(axis=1)).ravel().astype(np.float64)
+    col_tot = np.asarray(X_in.sum(axis=0)).ravel().astype(np.float64)
     pos_c = col_tot[col_tot > 0]
     med_c = float(np.median(pos_c)) if pos_c.size > 0 else 1.0
     bg_leaf_w = np.minimum(col_tot, med_c) / np.maximum(col_tot, 1.0)
@@ -239,10 +250,8 @@ def differential_accessibility(
     n_gcb = hist_P.shape[0]
     P_leaf = _eval_stieltjes_deg2(gc_arr, st_params)
 
-    # Pre-index active cells in A U B and classify donor design (O(N) vectorized, zero O(N^2) loops!)
     i_ab = np.concatenate([idx_a, idx_b])
     is_a_ab = np.concatenate([np.ones(idx_a.size, dtype=bool), np.zeros(idx_b.size, dtype=bool)])
-    n_ab = i_ab.size
 
     design = "cell"
     if donor_labels is not None:
@@ -256,7 +265,6 @@ def differential_accessibility(
         pure_b_d = (cnt_b_d >= 1) & (cnt_a_d == 0)
         if int(paired_d.sum()) >= 2:
             design = "paired_donor"
-            # Keep donors containing both A and B cells for exact paired within-donor inference
             keep_d_ids = np.flatnonzero(paired_d)
             d_remap = np.full(n_donors, -1, dtype=np.int32)
             d_remap[keep_d_ids] = np.arange(keep_d_ids.size, dtype=np.int32)
@@ -266,8 +274,6 @@ def differential_accessibility(
             is_a_ab = is_a_ab[ok_c]
             cell_d = cell_d[ok_c]
             n_donors_eff = int(keep_d_ids.size)
-            # Pre-index cells per donor for O(N) within-donor stratified permutation mirrors
-            X_ab_pd = X_csr[i_ab].tocsr()
             donor_cells = [np.flatnonzero(cell_d == d) for d in range(n_donors_eff)]
             donor_n_a = [int(is_a_ab[dc].sum()) for dc in donor_cells]
         elif int(pure_a_d.sum()) >= 2 and int(pure_b_d.sum()) >= 2:
@@ -281,8 +287,14 @@ def differential_accessibility(
             is_a_ab = is_a_ab[ok_c]
             cell_d = cell_d[ok_c]
             n_donors_eff = int(keep_d_ids.size)
-            U_d = sp.csr_matrix((np.ones(i_ab.size, np.float32), (cell_d, np.arange(i_ab.size))), shape=(n_donors_eff, i_ab.size))
-            X_unit_csc = (U_d @ X_csr[i_ab]).tocsc()
+            U_d = sp.csr_matrix(
+                (np.ones(i_ab.size, np.float32), (cell_d, i_ab)),
+                shape=(n_donors_eff, n_cells),
+            )
+            if is_store:
+                X_unit_csc = sp.csc_matrix(np.vstack([X_in.dot_left(U_d[d].toarray().ravel()) for d in range(n_donors_eff)]), dtype=np.float32)
+            else:
+                X_unit_csc = (U_d @ X_in).tocsc()
             unit_depth = np.asarray(X_unit_csc.sum(axis=1)).ravel().astype(np.float64)
             unit_is_a_obs = pure_a_d[keep_d_ids]
         else:
@@ -292,15 +304,13 @@ def differential_accessibility(
             )
 
     if design == "cell":
-        X_ab_csc = X_csr[i_ab].tocsc()
         ab_depth = n_frag[i_ab]
+        X_csr_ref = None if is_store else (X_in if (sp.isspmatrix_csr(X_in) and X_in.dtype == np.float32) else X_in.tocsr().astype(np.float32))
 
-    # Pre-index per-chromosome sorted leaves once
     L_eff_bp = float(sum(int(dataset.chrom_lengths[c]) for c in dataset.chroms))
     base_step = max(1, int(dataset.physics.leaf_bp))
     min_w_bp = int(min_width_bp) if min_width_bp is not None else max(base_step, int(dataset.physics.nfr_upper_bp))
     min_w_bins = max(1, min_w_bp // base_step)
-    max_w_bins = max(min_w_bins, max_width_bp // base_step)
 
     chr_meta = []
     for cid, cname in enumerate(dataset.chroms):
@@ -319,17 +329,98 @@ def differential_accessibility(
         n_grid = int(gb_rel.max()) + 1
         chr_meta.append((cid, cname, lidx, st, en, pref_max_en, gb_rel, g_min, n_grid))
 
-    def _run_one_contrast(contrast_spec, is_obs: bool):
-        """Run identical Stage 1 + Stage 2 on either observed contrast or one exchangeable mirror."""
+    def _cell_group_sums(c_is_a: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float, float]:
+        """Zero-copy O(nnz) CSR group sums using indicator @ X (never copies the full matrix!)."""
+        ind_a = np.zeros(n_cells, dtype=np.float64)
+        ind_b = np.zeros(n_cells, dtype=np.float64)
+        ind_a[i_ab[c_is_a]] = 1.0
+        ind_b[i_ab[~c_is_a]] = 1.0
+        if is_store:
+            cnt_a = X_in.dot_left(ind_a)
+            cnt_b = X_in.dot_left(ind_b)
+        else:
+            cnt_a = np.asarray(ind_a @ X_csr_ref).ravel().astype(np.float64)
+            cnt_b = np.asarray(ind_b @ X_csr_ref).ravel().astype(np.float64)
+        return cnt_a, cnt_b, float(ab_depth[c_is_a].sum()), float(ab_depth[~c_is_a].sum())
+
+    def _cell_interval_fano_batched(
+        lidx: np.ndarray,
+        intervals: list,
+        c_is_a: np.ndarray,
+        w_A_full: np.ndarray,
+        w_B_full: np.ndarray,
+        bess_A: float,
+        bess_B: float,
+        is_a_full: np.ndarray,
+        is_b_full: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Compute exact Stage-2 cell-level Fano overdispersion (phi_A, phi_B) for ALL intervals on a chrom
+        in ONE chunked sparse product X_chunk @ M_int (zero per-interval CSC slicing, bounded RAM!)."""
+        n_iv = len(intervals)
+        rows_m, cols_m = [], []
+        k_A_arr = np.empty(n_iv, dtype=np.float64)
+        k_B_arr = np.empty(n_iv, dtype=np.float64)
+        for iv_i, (l0, l1, kA, kB) in enumerate(intervals):
+            rows_m.append(lidx[l0:l1].astype(np.int32))
+            cols_m.append(np.full(l1 - l0, iv_i, dtype=np.int32))
+            k_A_arr[iv_i] = kA
+            k_B_arr[iv_i] = kB
+        M_int = sp.csc_matrix(
+            (np.ones(sum(r.size for r in rows_m), dtype=np.float32), (np.concatenate(rows_m), np.concatenate(cols_m))),
+            shape=(n_leaves, n_iv),
+            dtype=np.float32,
+        )
+        # Expand sum((y - k*w)^2) = sum(y^2) - 2*k*sum(y*w) + k^2*sum(w^2) in ONE streaming chunk pass!
+        sum_y2_A = np.zeros(n_iv, dtype=np.float64)
+        sum_yw_A = np.zeros(n_iv, dtype=np.float64)
+        sum_y2_B = np.zeros(n_iv, dtype=np.float64)
+        sum_yw_B = np.zeros(n_iv, dtype=np.float64)
+        sum_w2_A = float(np.sum(w_A_full * w_A_full))
+        sum_w2_B = float(np.sum(w_B_full * w_B_full))
+
+        chunk_sz = 16384
+        chunk_iter = (
+            X_in.iter_row_chunks(chunk_sz, dtype=np.float32)
+            if is_store
+            else ((r0, min(n_cells, r0 + chunk_sz), X_csr_ref[r0 : min(n_cells, r0 + chunk_sz)]) for r0 in range(0, n_cells, chunk_sz))
+        )
+        for r0, r1, Xc in chunk_iter:
+            ma = is_a_full[r0:r1]
+            mb = is_b_full[r0:r1]
+            if not (np.any(ma) or np.any(mb)):
+                continue
+            Y_c = Xc @ M_int  # sparse (chunk, n_iv)
+            if np.any(ma):
+                Ya = Y_c[ma]
+                Ya2 = Ya.astype(np.float64); Ya2.data = Ya2.data ** 2
+                sum_y2_A += np.asarray(Ya2.sum(axis=0)).ravel()
+                sum_yw_A += np.asarray(w_A_full[r0:r1][ma] @ Ya).ravel()
+            if np.any(mb):
+                Yb = Y_c[mb]
+                Yb2 = Yb.astype(np.float64); Yb2.data = Yb2.data ** 2
+                sum_y2_B += np.asarray(Yb2.sum(axis=0)).ravel()
+                sum_yw_B += np.asarray(w_B_full[r0:r1][mb] @ Yb).ravel()
+
+        rss_A = np.maximum(0.0, sum_y2_A - 2.0 * k_A_arr * sum_yw_A + (k_A_arr * k_A_arr) * sum_w2_A)
+        rss_B = np.maximum(0.0, sum_y2_B - 2.0 * k_B_arr * sum_yw_B + (k_B_arr * k_B_arr) * sum_w2_B)
+        phi_A = np.where(k_A_arr >= 1.0, bess_A * rss_A / np.maximum(k_A_arr, 1.0), 1.0)
+        phi_B = np.where(k_B_arr >= 1.0, bess_B * rss_B / np.maximum(k_B_arr, 1.0), 1.0)
+        return phi_A, phi_B
+
+    def _run_one_contrast(contrast_spec):
+        """Run identical Stage 1 + Stage 2 on observed contrast or one exchangeable permutation mirror."""
         if design == "paired_donor":
-            # contrast_spec is boolean array c_is_a of length i_ab.size (exact within-donor group sizes preserved!)
             c_is_a = contrast_spec
             rows_pa = np.flatnonzero(c_is_a)
             rows_pb = np.flatnonzero(~c_is_a)
-            U_dA = sp.csr_matrix((np.ones(rows_pa.size, np.float32), (cell_d[rows_pa], rows_pa)), shape=(n_donors_eff, i_ab.size))
-            U_dB = sp.csr_matrix((np.ones(rows_pb.size, np.float32), (cell_d[rows_pb], rows_pb)), shape=(n_donors_eff, i_ab.size))
-            X_dA_cur = (U_dA @ X_ab_pd).tocsc()
-            X_dB_cur = (U_dB @ X_ab_pd).tocsc()
+            U_dA = sp.csr_matrix((np.ones(rows_pa.size, np.float32), (cell_d[rows_pa], i_ab[rows_pa])), shape=(n_donors_eff, n_cells))
+            U_dB = sp.csr_matrix((np.ones(rows_pb.size, np.float32), (cell_d[rows_pb], i_ab[rows_pb])), shape=(n_donors_eff, n_cells))
+            if is_store:
+                X_dA_cur = sp.csc_matrix(np.vstack([X_in.dot_left(U_dA[d].toarray().ravel()) for d in range(n_donors_eff)]), dtype=np.float32)
+                X_dB_cur = sp.csc_matrix(np.vstack([X_in.dot_left(U_dB[d].toarray().ravel()) for d in range(n_donors_eff)]), dtype=np.float32)
+            else:
+                X_dA_cur = (U_dA @ X_in).tocsc()
+                X_dB_cur = (U_dB @ X_in).tocsc()
             n_dA_cur = np.asarray(X_dA_cur.sum(axis=1)).ravel().astype(np.float64)
             n_dB_cur = np.asarray(X_dB_cur.sum(axis=1)).ravel().astype(np.float64)
             cnt_A_leaf = np.asarray(X_dA_cur.sum(axis=0)).ravel().astype(np.float64)
@@ -342,12 +433,26 @@ def differential_accessibility(
             cnt_B_leaf = np.asarray(X_unit_csc[~u_is_a].sum(axis=0)).ravel().astype(np.float64)
             tot_A = float(unit_depth[u_is_a].sum())
             tot_B = float(unit_depth[~u_is_a].sum())
+            eA_s = max(float(unit_depth[u_is_a].sum()), 1e-12)
+            eB_s = max(float(unit_depth[~u_is_a].sum()), 1e-12)
+            w_A_u = unit_depth[u_is_a] / eA_s
+            w_B_u = unit_depth[~u_is_a] / eB_s
+            bess_A_u = 1.0 / max(1.0 - float(np.sum(w_A_u * w_A_u)), 1e-6)
+            bess_B_u = 1.0 / max(1.0 - float(np.sum(w_B_u * w_B_u)), 1e-6)
         else:
             c_is_a = contrast_spec
-            cnt_A_leaf = np.asarray(X_ab_csc[c_is_a].sum(axis=0)).ravel().astype(np.float64)
-            cnt_B_leaf = np.asarray(X_ab_csc[~c_is_a].sum(axis=0)).ravel().astype(np.float64)
-            tot_A = float(ab_depth[c_is_a].sum())
-            tot_B = float(ab_depth[~c_is_a].sum())
+            cnt_A_leaf, cnt_B_leaf, tot_A, tot_B = _cell_group_sums(c_is_a)
+            # Hoist cell exposure weights ONCE per contrast (never recomputed inside interval loop!)
+            is_a_full = np.zeros(n_cells, dtype=bool)
+            is_b_full = np.zeros(n_cells, dtype=bool)
+            is_a_full[i_ab[c_is_a]] = True
+            is_b_full[i_ab[~c_is_a]] = True
+            eA_s = max(tot_A, 1e-12)
+            eB_s = max(tot_B, 1e-12)
+            w_A_full = np.where(is_a_full, n_frag / eA_s, 0.0)
+            w_B_full = np.where(is_b_full, n_frag / eB_s, 0.0)
+            bess_A_c = 1.0 / max(1.0 - float(np.sum(w_A_full * w_A_full)), 1e-6)
+            bess_B_c = 1.0 / max(1.0 - float(np.sum(w_B_full * w_B_full)), 1e-6)
 
         cnt_AB_leaf = cnt_A_leaf + cnt_B_leaf
         p0_leaf, hA_leaf, hB_leaf = _fit_conditional_gc_p0(cnt_A_leaf, cnt_B_leaf, tot_A, tot_B, bg_leaf_w, P_leaf, n_gcb)
@@ -369,55 +474,70 @@ def differential_accessibility(
             pref_EA = np.concatenate([[0.0], np.cumsum(gEA)])
             pref_EAB = np.concatenate([[0.0], np.cumsum(gEAB)])
 
+            # Uncapped max_width_bp scans up to full chromosome length
+            max_w_bins_c = n_grid if max_width_bp is None else max(min_w_bins, int(max_width_bp) // base_step)
             s_b, e_b, t_ms, glr_z = _run_rw_scan_1d(
                 pref_A, pref_AB, pref_EA, pref_EAB,
                 step_bp=float(base_step), L_eff_bp=L_eff_bp,
-                min_w_bins=min_w_bins, max_w_bins=max_w_bins,
-                screen_thresh=-0.5, max_out=5000,
+                min_w_bins=min_w_bins, max_w_bins=max_w_bins_c,
+                screen_thresh=-0.5, max_out=None,
             )
             if s_b.size == 0:
                 continue
 
-            # Pre-slice chromosome CSC once for blazing Stage-2 verification!
-            if design == "paired_donor":
-                X_cA = X_dA_cur[:, lidx]
-                X_cB = X_dB_cur[:, lidx]
-            elif design == "nested_donor":
-                X_cU = X_unit_csc[:, lidx]
-            else:
-                X_cAB = X_ab_csc[:, lidx]
-
+            # Pre-filter valid intervals on this chromosome
+            valid_ivs = []
             for sb, eb, t_val, gz in zip(s_b, e_b, t_ms, glr_z):
                 st_bp = int((int(sb) + g_min) * base_step)
                 en_bp = int((int(eb) + g_min) * base_step)
                 width_bp = max(base_step, en_bp - st_bp)
-                # Exact interval overlap even for variable-width leaves using pref_max_en!
                 l0 = int(np.searchsorted(pref_max_en, st_bp, side="right"))
                 l1 = int(np.searchsorted(st, en_bp, side="left"))
                 if l1 <= l0:
                     continue
-
                 k_A = float(cA[l0:l1].sum())
                 m_AB = float(cAB[l0:l1].sum())
                 if m_AB < 3.0:
                     continue
                 k_B = m_AB - k_A
                 p0_I = float(np.clip(np.sum(p0_c[l0:l1] * cAB[l0:l1]) / max(m_AB, 1e-12), 1e-12, 1.0 - 1e-12))
-                v_bin = max(m_AB * p0_I * (1.0 - p0_I), 1e-12)
+                valid_ivs.append((st_bp, en_bp, width_bp, l0, l1, k_A, k_B, m_AB, p0_I, float(gz)))
+            if not valid_ivs:
+                continue
 
+            if design == "cell":
+                phi_A_all, phi_B_all = _cell_interval_fano_batched(
+                    lidx, [(x[3], x[4], x[5], x[6]) for x in valid_ivs],
+                    c_is_a, w_A_full, w_B_full, bess_A_c, bess_B_c, is_a_full, is_b_full,
+                )
+                for idx_v, (st_bp, en_bp, width_bp, l0, l1, k_A, k_B, m_AB, p0_I, gz) in enumerate(valid_ivs):
+                    phi_eff = max(1.0, (1.0 - p0_I) * float(phi_A_all[idx_v]) + p0_I * float(phi_B_all[idx_v]))
+                    z_sand = gz / np.sqrt(phi_eff)
+                    pen = float(np.sqrt(2.0 * np.log(max(np.e, np.e * L_eff_bp / float(width_bp)))))
+                    t_final = (z_sand - pen) if z_sand >= 0.0 else (z_sand + pen)
+                    if (z_sand >= 0.0 and t_final <= 0.0) or (z_sand < 0.0 and t_final >= 0.0):
+                        continue
+                    rate_a = (k_A + 0.5) / max(m_AB * p0_I + 0.5, 1e-12)
+                    rate_b = (k_B + 0.5) / max(m_AB * (1.0 - p0_I) + 0.5, 1e-12)
+                    l2fc = float(np.log2(max(rate_a, 1e-12) / max(rate_b, 1e-12)))
+                    records.append((cname, st_bp, en_bp, width_bp, l2fc, k_A, k_B, t_final, z_sand))
+                continue
+
+            if design == "paired_donor":
+                X_cA = X_dA_cur[:, lidx]
+                X_cB = X_dB_cur[:, lidx]
+            else:
+                X_cU = X_unit_csc[:, lidx]
+
+            for st_bp, en_bp, width_bp, l0, l1, k_A, k_B, m_AB, p0_I, gz in valid_ivs:
                 if design == "paired_donor":
-                    # Exact donor-stratified paired counts (preserving each donor's exact group sizes!)
                     yA_d = np.asarray(X_cA[:, l0:l1].sum(axis=1)).ravel().astype(np.float64)
                     yB_d = np.asarray(X_cB[:, l0:l1].sum(axis=1)).ravel().astype(np.float64)
-                    eA_d = n_dA_cur
-                    eB_d = n_dB_cur
+                    eA_d, eB_d = n_dA_cur, n_dB_cur
                     m_d = yA_d + yB_d
-                    # Within-donor null share absorbs donor depth ratio & group GC ratio
                     hA_I = float(np.mean(hA_leaf[lidx[l0:l1]]))
                     hB_I = float(np.mean(hB_leaf[lidx[l0:l1]]))
                     p0_d = np.clip((eA_d * hA_I) / np.maximum(eA_d * hA_I + eB_d * hB_I, 1e-12), 1e-12, 1.0 - 1e-12)
-                    # Estimate common paired log-odds shift delta_hat solving sum_d m_d * sigmoid(logit(p0_d) + delta) = k_A
-                    # so donor dispersion is measured on CENTERED residuals e_d = yA_d - m_d * p1_d (no sqrt(D-1) power ceiling!)
                     logit0 = np.log(p0_d / (1.0 - p0_d))
                     delta = 0.0
                     k_A_d_sum = float(np.sum(yA_d))
@@ -434,42 +554,22 @@ def differential_accessibility(
                     D_eff = float(e_d.size)
                     v_exp_1 = float(np.sum(m_d * p1_d * (1.0 - p1_d)))
                     phi_paired = max(1.0, (D_eff / max(D_eff - 1.0, 1.0)) * float(np.sum(e_d * e_d)) / max(v_exp_1, 1e-12))
-                    # Exact donor-stratified signed Binomial GLR scaled by centered paired-donor dispersion sqrt(phi_paired)
                     p0_strat = float(np.clip(np.sum(m_d * p0_d) / max(m_AB, 1e-12), 1e-12, 1.0 - 1e-12))
                     gz_strat = float(_signed_binom_glr_vec(np.array([k_A_d_sum]), np.array([m_AB]), np.array([p0_strat]))[0])
                     z_sand = gz_strat / np.sqrt(phi_paired)
                 else:
-                    if design == "nested_donor":
-                        y_u = np.asarray(X_cU[:, l0:l1].sum(axis=1)).ravel().astype(np.float64)
-                        e_u = unit_depth
-                        u_a = contrast_spec
-                    else:
-                        y_u = np.asarray(X_cAB[:, l0:l1].sum(axis=1)).ravel().astype(np.float64)
-                        e_u = ab_depth
-                        u_a = contrast_spec
-
-                    u_b = ~u_a
-                    eA_s = max(float(e_u[u_a].sum()), 1e-12)
-                    eB_s = max(float(e_u[u_b].sum()), 1e-12)
-                    w_A = e_u[u_a] / eA_s
-                    w_B = e_u[u_b] / eB_s
-                    # Exact unequal-exposure Bessel correction 1 / (1 - sum w_u^2)!
-                    bess_A = 1.0 / max(1.0 - float(np.sum(w_A * w_A)), 1e-6)
-                    bess_B = 1.0 / max(1.0 - float(np.sum(w_B * w_B)), 1e-6)
-                    mu_A = k_A * w_A
-                    mu_B = k_B * w_B
-                    r_A = y_u[u_a] - mu_A
-                    r_B = y_u[u_b] - mu_B
-                    phi_A = (bess_A * float(np.sum(r_A * r_A)) / max(k_A, 1.0)) if k_A >= 1.0 else 1.0
-                    phi_B = (bess_B * float(np.sum(r_B * r_B)) / max(k_B, 1.0)) if k_B >= 1.0 else 1.0
+                    y_u = np.asarray(X_cU[:, l0:l1].sum(axis=1)).ravel().astype(np.float64)
+                    r_A = y_u[u_is_a] - k_A * w_A_u
+                    r_B = y_u[~u_is_a] - k_B * w_B_u
+                    phi_A = (bess_A_u * float(np.sum(r_A * r_A)) / max(k_A, 1.0)) if k_A >= 1.0 else 1.0
+                    phi_B = (bess_B_u * float(np.sum(r_B * r_B)) / max(k_B, 1.0)) if k_B >= 1.0 else 1.0
                     phi_eff = max(1.0, (1.0 - p0_I) * phi_A + p0_I * phi_B)
-                    z_sand = float(gz) / np.sqrt(phi_eff)
+                    z_sand = gz / np.sqrt(phi_eff)
 
                 pen = float(np.sqrt(2.0 * np.log(max(np.e, np.e * L_eff_bp / float(width_bp)))))
                 t_final = (z_sand - pen) if z_sand >= 0.0 else (z_sand + pen)
                 if (z_sand >= 0.0 and t_final <= 0.0) or (z_sand < 0.0 and t_final >= 0.0):
                     continue
-
                 rate_a = (k_A + 0.5) / max(m_AB * p0_I + 0.5, 1e-12)
                 rate_b = (k_B + 0.5) / max(m_AB * (1.0 - p0_I) + 0.5, 1e-12)
                 l2fc = float(np.log2(max(rate_a, 1e-12) / max(rate_b, 1e-12)))
@@ -477,27 +577,18 @@ def differential_accessibility(
 
         return records
 
-    # 1. Run observed contrast
-    if design == "paired_donor":
-        obs_spec = is_a_ab
-    elif design == "nested_donor":
-        obs_spec = unit_is_a_obs
-    else:
-        obs_spec = is_a_ab
-    obs_recs = _run_one_contrast(obs_spec, is_obs=True)
+    obs_spec = unit_is_a_obs if design == "nested_donor" else is_a_ab
+    obs_recs = _run_one_contrast(obs_spec)
     if not obs_recs:
         return pd.DataFrame(columns=cols_out)
 
-    # 2. Run M exchangeable mirrors identically through Stage 1 + Stage 2!
     rng = np.random.default_rng(seed + 4242)
     null_scores_all = []
     actual_mirrors = 0
 
     if design == "paired_donor":
-        # Exact within-donor stratified permutation mirrors: permute cell labels strictly inside each donor
-        # keeping EVERY donor's exact (n_A_d, n_B_d) group size fixed -> 100% exchangeable at ANY group share!
         mirror_specs = []
-        for _ in range(n_mirrors):
+        for _ in range(eff_mirrors):
             perm = np.zeros(i_ab.size, dtype=bool)
             for dc, na_d in zip(donor_cells, donor_n_a):
                 if na_d > 0:
@@ -508,7 +599,7 @@ def differential_accessibility(
         mirror_specs = []
         attempts = 0
         seen_perms = {tuple(unit_is_a_obs.tolist()), tuple((~unit_is_a_obs).tolist())}
-        while len(mirror_specs) < n_mirrors and attempts < n_mirrors * 40:
+        while len(mirror_specs) < eff_mirrors and attempts < eff_mirrors * 40:
             attempts += 1
             perm = np.zeros(n_donors_eff, dtype=bool)
             perm[rng.choice(n_donors_eff, size=n_ua, replace=False)] = True
@@ -517,8 +608,7 @@ def differential_accessibility(
                 seen_perms.add(key_p)
                 mirror_specs.append(perm)
         if not mirror_specs:
-            # Tiny 2v2 fallback: include distinct non-identity permutations
-            for _ in range(min(n_mirrors, 4)):
+            for _ in range(min(eff_mirrors, 4)):
                 perm = np.zeros(n_donors_eff, dtype=bool)
                 perm[rng.choice(n_donors_eff, size=n_ua, replace=False)] = True
                 if not np.array_equal(perm, unit_is_a_obs):
@@ -526,13 +616,13 @@ def differential_accessibility(
     else:
         n_ca = int(is_a_ab.sum())
         mirror_specs = []
-        for _ in range(n_mirrors):
+        for _ in range(eff_mirrors):
             perm = np.zeros(i_ab.size, dtype=bool)
             perm[rng.choice(i_ab.size, size=n_ca, replace=False)] = True
             mirror_specs.append(perm)
 
     for m_spec in mirror_specs:
-        m_recs = _run_one_contrast(m_spec, is_obs=False)
+        m_recs = _run_one_contrast(m_spec)
         actual_mirrors += 1
         if m_recs:
             null_scores_all.extend([abs(r[7]) for r in m_recs])
@@ -540,10 +630,128 @@ def differential_accessibility(
     df = pd.DataFrame(obs_recs, columns=cols_out[:9])
     obs_abs = np.abs(df["score"].values.astype(np.float64))
     null_abs = np.asarray(null_scores_all, dtype=np.float64)
-
-    # Exact Barber-Candes +1 pooled mirror-knockoff q-values (zero miscalibrated parametric hack!)
-    qvals = _pooled_knockoff_qvalues(obs_abs, null_abs, n_mirrors=max(actual_mirrors, 1))
+    qvals = _pooled_permutation_qvalues(obs_abs, null_abs, n_mirrors=max(actual_mirrors, 1))
     df["qvalue"] = qvals
     df["significant"] = df["qvalue"] <= alpha
-    df = df.sort_values(by=["significant", "qvalue", "score"], ascending=[False, True, False], key=lambda s: np.abs(s) if s.name == "score" else s).reset_index(drop=True)
+    df = df.sort_values(
+        by=["significant", "qvalue", "score"],
+        ascending=[False, True, False],
+        key=lambda s: np.abs(s) if s.name == "score" else s,
+    ).reset_index(drop=True)
     return df
+
+
+def call_accessible_elements(
+    dataset: ChromatinDataset,
+    cell_mask: Optional[np.ndarray] = None,
+    alpha: float = 0.05,
+    min_width_bp: Optional[int] = None,
+    max_width_bp: Optional[int] = None,
+) -> pd.DataFrame:
+    """One-sample continuous multi-scale peak-free accessible-element caller (MACS3 successor).
+
+    Runs the Rivera-Walther continuous multiscale Binomial-GLR scan contrasting observed chromatin
+    coverage against the local + chromosome-wide background rate (Poisson/Binomial exact GLR with
+    Dumbgen-Spokoiny scale calibration and BH FDR across all chromosomes).
+    """
+    cols_out = ["chrom", "start", "end", "width_bp", "counts", "expected", "fold_enrichment", "score", "z_glr", "qvalue", "significant"]
+    X_in = dataset.X_leaf
+    n_cells, n_leaves = X_in.shape
+    if cell_mask is not None:
+        ind = np.asarray(cell_mask, dtype=bool).ravel().astype(np.float64)
+        if ind.size != n_cells:
+            raise ValueError(f"cell_mask length {ind.size} != n_cells {n_cells}.")
+        leaf_cnt = X_in.dot_left(ind) if isinstance(X_in, CompactChromatinStore) else np.asarray(ind @ X_in).ravel().astype(np.float64)
+    else:
+        leaf_cnt = np.asarray(X_in.sum(axis=0)).ravel().astype(np.float64)
+
+    if float(leaf_cnt.sum()) < 3.0:
+        return pd.DataFrame(columns=cols_out)
+
+    base_step = max(1, int(dataset.physics.leaf_bp))
+    min_w_bp = int(min_width_bp) if min_width_bp is not None else max(base_step, int(dataset.physics.nfr_upper_bp))
+    min_w_bins = max(1, min_w_bp // base_step)
+    L_eff_bp = float(sum(int(dataset.chrom_lengths[c]) for c in dataset.chroms))
+
+    # Unbiased iterative Poisson upper-tail trimmed background:
+    # Mask ONLY bins exceeding mu + 4*sqrt(max(mu, 1)) (P < 3e-5 on uniform Poisson, so ZERO downward
+    # bias on uniform nulls, while open chromatin peaks 5-100x above background are cleanly excluded!).
+    tot_bins_all = max(L_eff_bp / float(base_step), float(n_leaves), 1.0)
+    n_zero_bins = max(0.0, tot_bins_all - float(n_leaves))
+    lam_global = float(leaf_cnt.sum()) / tot_bins_all
+    for _ in range(4):
+        hi_cut = lam_global + 4.0 * np.sqrt(max(lam_global, 1.0))
+        bg_m = leaf_cnt <= hi_cut
+        n_bg_tot = n_zero_bins + float(bg_m.sum())
+        if n_bg_tot <= 0.0:
+            break
+        lam_new = float(leaf_cnt[bg_m].sum()) / n_bg_tot
+        if abs(lam_new - lam_global) <= 1e-6 * max(lam_global, 1.0):
+            lam_global = lam_new
+            break
+        lam_global = lam_new
+    lam_global = max(lam_global, 1e-6)
+    hi_cut_final = lam_global + 4.0 * np.sqrt(max(lam_global, 1.0))
+
+    recs = []
+    for cid, cname in enumerate(dataset.chroms):
+        lidx = np.flatnonzero(dataset.leaf_chrom_idx == cid)
+        if lidx.size == 0:
+            continue
+        st = dataset.leaf_start_bp[lidx].astype(np.int64)
+        c_cnt = leaf_cnt[lidx]
+        gb = (st // base_step).astype(np.int64)
+        g_min = int(gb.min())
+        gb_rel = (gb - g_min).astype(np.int32)
+        n_grid = int(gb_rel.max()) + 1
+        g_obs = np.bincount(gb_rel, weights=c_cnt, minlength=n_grid)
+        # Local 10-kb background over non-outlier bins (substituting lam_global on masked peak bins only!)
+        win_bg = min(n_grid, max(1, int(round(10_000.0 / base_step))))
+        ker = np.ones(win_bg, dtype=np.float64)
+        g_bg_only = np.where(g_obs <= hi_cut_final, g_obs, lam_global)
+        g_loc = np.convolve(g_bg_only, ker, mode="same") / np.maximum(np.convolve(np.ones(n_grid), ker, mode="same"), 1.0)
+        # Also include local chromosome mean (protects against whole-chromosome copy-number/aneuploidy!)
+        chr_bg_m = g_obs <= hi_cut_final
+        lam_chr = float(g_obs[chr_bg_m].mean()) if np.any(chr_bg_m) else lam_global
+        g_exp = np.maximum(np.maximum(lam_global, lam_chr), g_loc)
+
+        # Exact 1-sample Poisson GLR limit: Bin(k, k + C*mu; 1/(1+C)) -> Pois(k; mu) as C -> inf (C=1000)
+        C_pois = 1000.0
+        pref_A = np.concatenate([[0.0], np.cumsum(g_obs)])
+        pref_exp = np.concatenate([[0.0], np.cumsum(g_exp)])
+        pref_AB = pref_A + C_pois * pref_exp
+        pref_EA = pref_AB / (1.0 + C_pois)
+        pref_EAB = pref_AB
+
+        max_w_bins_c = min(n_grid, max(min_w_bins, int(25_000 if max_width_bp is None else max_width_bp) // base_step))
+        s_b, e_b, t_ms, glr_z = _run_rw_scan_1d(
+            pref_A, pref_AB, pref_EA, pref_EAB,
+            step_bp=float(base_step), L_eff_bp=L_eff_bp,
+            min_w_bins=min_w_bins, max_w_bins=max_w_bins_c,
+            screen_thresh=0.0, max_out=None,
+        )
+        for sb, eb, tv, gz in zip(s_b, e_b, t_ms, glr_z):
+            if gz <= 0.0 or tv <= 0.0:
+                continue
+            st_bp = int((int(sb) + g_min) * base_step)
+            en_bp = int((int(eb) + g_min) * base_step)
+            w_bp = max(base_step, en_bp - st_bp)
+            obs_i = float(pref_A[eb] - pref_A[sb])
+            exp_i = float(pref_exp[eb] - pref_exp[sb])
+            fe = obs_i / max(exp_i, 1e-6)
+            recs.append((cname, st_bp, en_bp, w_bp, obs_i, exp_i, fe, float(tv), float(gz)))
+
+    if not recs:
+        return pd.DataFrame(columns=cols_out)
+
+    df = pd.DataFrame(recs, columns=cols_out[:9])
+    # Exact one-sided p-value from Dumbgen-Spokoiny calibrated multiscale score
+    pvals = norm.sf(df["score"].to_numpy(dtype=np.float64))
+    ord_p = np.argsort(pvals)
+    ranks = np.arange(1, pvals.size + 1, dtype=np.float64)
+    q_s = np.minimum(1.0, np.minimum.accumulate((pvals[ord_p] * float(pvals.size) / ranks)[::-1])[::-1])
+    qvals = np.empty_like(pvals)
+    qvals[ord_p] = q_s
+    df["qvalue"] = qvals
+    df["significant"] = df["qvalue"] <= alpha
+    return df.sort_values(by=["significant", "qvalue", "score"], ascending=[False, True, False]).reset_index(drop=True)

@@ -6,7 +6,7 @@ import hashlib
 import os
 import shutil
 import subprocess
-import tempfile
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -52,6 +52,34 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.intaglio_hollow_spmm.restype = None
 
+    if hasattr(lib, "intaglio_hollow_spmm_csr_csc"):
+        lib.intaglio_hollow_spmm_csr_csc.argtypes = [
+            c_i64_p, c_i32_p, ctypes.c_void_p,
+            c_i64_p, c_i32_p, ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            c_f32_p, c_f32_p, c_f32_p,
+            c_f32_p, c_f32_p,
+        ]
+        lib.intaglio_hollow_spmm_csr_csc.restype = None
+
+    if hasattr(lib, "intaglio_score_tn5_track_chrom"):
+        lib.intaglio_score_tn5_track_chrom.argtypes = [
+            c_u8_p, ctypes.c_int64,
+            c_i64_p, c_i64_p, ctypes.c_int32,
+            c_f32_p, c_f32_p, ctypes.c_int32,
+            c_f32_p,
+        ]
+        lib.intaglio_score_tn5_track_chrom.restype = None
+
+    if hasattr(lib, "intaglio_csr_to_csc_u8"):
+        lib.intaglio_csr_to_csc_u8.argtypes = [
+            c_i64_p, c_i32_p, c_u8_p,
+            ctypes.c_int32, ctypes.c_int32,
+            c_i64_p, c_i32_p, c_u8_p,
+        ]
+        lib.intaglio_csr_to_csc_u8.restype = None
+
     lib.intaglio_rivera_walther_scan.argtypes = [
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
         ctypes.c_int32, ctypes.c_double, ctypes.c_double,
@@ -89,16 +117,17 @@ def _try_load(path: Path) -> Optional[ctypes.CDLL]:
 
 
 def get_native_lib(compile_if_missing: bool = True) -> Optional[ctypes.CDLL]:
-    """Load libintaglio_core.so, compiling on demand into a user cache directory if absent or incompatible."""
+    """Load libintaglio_core.{so,dylib}, compiling on demand into a user cache directory if absent."""
     global _LIB, _TRIED
     if _TRIED:
         return _LIB
     _TRIED = True
     here = Path(__file__).resolve().parent
-    lib = _try_load(here / "libintaglio_core.so")
-    if lib is not None:
-        _LIB = lib
-        return _LIB
+    for fname in ("libintaglio_core.so", "libintaglio_core.dylib"):
+        lib = _try_load(here / fname)
+        if lib is not None:
+            _LIB = lib
+            return _LIB
     cpp_path = here / "csrc" / "intaglio_core.cpp"
     if compile_if_missing and cpp_path.exists():
         src_hash = hashlib.sha256(cpp_path.read_bytes()).hexdigest()[:16]
@@ -111,28 +140,40 @@ def get_native_lib(compile_if_missing: bool = True) -> Optional[ctypes.CDLL]:
             os.chmod(cache_dir, 0o700)
         except OSError:
             pass
-        # Verify cache directory is owned by current user before loading any compiled library from it
         safe_cache = True
         if hasattr(os, "getuid"):
             st = os.stat(cache_dir)
             if st.st_uid != uid or (st.st_mode & 0o022):
                 safe_cache = False
-        cached_so = cache_dir / f"libintaglio_core_{src_hash}.so"
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        cached_so = cache_dir / f"libintaglio_core_{src_hash}{ext}"
         lib = _try_load(cached_so) if safe_cache else None
         if lib is None and safe_cache:
             cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
             if cxx:
-                tmp_so = cache_dir / f".libintaglio_core_{src_hash}_{os.getpid()}.so"
-                cmd = [cxx, "-O3", "-std=c++20", "-fopenmp", "-shared", "-fPIC", str(cpp_path), "-lz", "-o", str(tmp_so)]
-                res = subprocess.run(cmd, capture_output=True)
-                if res.returncode == 0:
-                    os.replace(tmp_so, cached_so)
-                    lib = _try_load(cached_so)
-                else:
+                tmp_so = cache_dir / f".libintaglio_core_{src_hash}_{os.getpid()}{ext}"
+                # Try OpenMP first; on macOS Apple Clang (no built-in -fopenmp), cleanly fall back to serial C++20
+                flag_sets = [
+                    ["-O3", "-std=c++20", "-fopenmp", "-shared", "-fPIC"],
+                    ["-O3", "-std=c++20", "-shared", "-fPIC"],
+                ]
+                built = False
+                last_rc = 1
+                for flags in flag_sets:
+                    cmd = [cxx, *flags, str(cpp_path), "-lz", "-o", str(tmp_so)]
+                    res = subprocess.run(cmd, capture_output=True)
+                    last_rc = res.returncode
+                    if res.returncode == 0:
+                        os.replace(tmp_so, cached_so)
+                        lib = _try_load(cached_so)
+                        built = (lib is not None)
+                        if built:
+                            break
+                if not built:
                     if tmp_so.exists():
                         tmp_so.unlink(missing_ok=True)
                     warnings.warn(
-                        f"INTAGLIO native C++20 build failed ({cxx}, exit {res.returncode}); falling back to pure Python/NumPy.",
+                        f"INTAGLIO native C++20 build failed ({cxx}, exit {last_rc}); falling back to pure Python/NumPy.",
                         RuntimeWarning,
                         stacklevel=2,
                     )

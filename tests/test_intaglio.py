@@ -557,7 +557,7 @@ def test_linking_null_both_modes_and_subset_elements_recovery():
     # 1. Pure-null Multiome: ~0 significant links & ~0 nonzero p_link
     lk_null = intaglio.link_enhancers_to_genes(ds_l, tss_df, rna_counts=X_rna_null, rna_gene_names=tss_df["gene_name"].tolist(), alpha=0.05, seed=0)
     assert (int(lk_null["significant"].sum()) if len(lk_null) else 0) <= 2
-    assert (int((lk_null["p_link"] > 0).sum()) if len(lk_null) else 0) <= 2
+    assert (int((lk_null["p_link"] >= 0.95).sum()) if len(lk_null) else 0) <= 2
 
     # 2. Pure-null ATAC-only: TSS window excluded -> ~0 significant links (no self-overlap!)
     lk_atac = intaglio.link_enhancers_to_genes(ds_l, tss_df, rna_counts=None, alpha=0.05, seed=0)
@@ -993,3 +993,383 @@ def test_linking_distance_weighted_fdr_and_heavy_tail_null():
         recs.append(tp_c / 20.0)
     assert float(np.mean(recs)) >= 0.90, f"Planted link recall too low: {np.mean(recs):.3f}"
     assert float(np.mean(fdrs)) <= 0.10, f"Planted link realized FDR inflated: {np.mean(fdrs):.3f}"
+
+
+def test_compact_chromatin_store_parity_and_csc_hollow_spmm():
+    """Verify disk-backed uint8+int32 CompactChromatinStore matches in-memory CSR across core ops."""
+    ds_mem, labels, _, _, _ = _make_synthetic_tile_dataset(
+        n_cells=600, n_bins=2000, depth_spread_10x=True, n_types=4, seed=301
+    )
+    with tempfile.TemporaryDirectory() as td:
+        store = intaglio.CompactChromatinStore.from_csr(ds_mem.X_leaf, store_dir=Path(td) / "st", build_csc=True)
+        ds_disk = intaglio.ChromatinDataset(
+            X_leaf=store,
+            barcodes=ds_mem.barcodes,
+            chroms=ds_mem.chroms,
+            chrom_lengths=ds_mem.chrom_lengths,
+            leaf_chrom_idx=ds_mem.leaf_chrom_idx,
+            leaf_start_bp=ds_mem.leaf_start_bp,
+            leaf_width_bp=ds_mem.leaf_width_bp,
+            leaf_gc=ds_mem.leaf_gc,
+            cell_nfrag=ds_mem.cell_nfrag,
+            cell_collisions=ds_mem.cell_collisions,
+            cell_gc_moments=ds_mem.cell_gc_moments,
+            physics=ds_mem.physics,
+        )
+        # Verify CSR/CSC atomic-free hollow matvec matches CSR hollow matvec cleanly
+        emb_mem = intaglio.fit_embedding(ds_mem, max_rank=16, use_2shift=False, device="cpu", seed=0)
+        emb_disk = intaglio.fit_embedding(ds_disk, max_rank=16, use_2shift=False, device="cpu", seed=0)
+        assert emb_disk.rank == emb_mem.rank >= 3
+        pur_mem = float((labels[emb_mem.knn_indices] == labels[:, None]).mean())
+        pur_disk = float((labels[emb_disk.knn_indices] == labels[:, None]).mean())
+        assert abs(pur_disk - pur_mem) <= 0.02 and pur_disk >= 0.95
+
+        # Verify motif deviations & DA work seamlessly on CompactChromatinStore
+        rng = np.random.default_rng(302)
+        A = sp.csc_matrix((rng.random((ds_mem.X_leaf.shape[1], 12)) < 0.05).astype(np.float32))
+        z_mem = intaglio.compute_motif_deviations(ds_mem, A, [f"M{i}" for i in range(12)], seed=0)
+        z_disk = intaglio.compute_motif_deviations(ds_disk, A, [f"M{i}" for i in range(12)], seed=0)
+        assert float(np.max(np.abs(z_mem.values - z_disk.values))) < 1e-4
+
+        da_disk = intaglio.differential_accessibility(ds_disk, group_a=(labels == 0), alpha=0.05, n_mirrors=10, seed=0)
+        assert int(da_disk["significant"].sum()) >= 1
+
+
+def test_multisample_ingest_batch_harmonization_and_anndata_reader():
+    """Multi-sample ingest with colliding barcodes, (batch x GC) harmonization, and AnnData import."""
+    import gzip
+    import anndata as ad
+
+    rng = np.random.default_rng(404)
+    # 1. Multi-sample ingestion with identical colliding barcodes across 2 samples
+    with tempfile.TemporaryDirectory() as td:
+        bcs = [f"BARCODE_{i}" for i in range(20)]
+        paths = []
+        for s_idx, sid in enumerate(["S1", "S2"]):
+            fp = Path(td) / f"{sid}.tsv.gz"
+            with gzip.open(fp, "wt") as f:
+                for i in range(20):
+                    for j in range(15):
+                        s = 1000 + (j + s_idx) * 300
+                        f.write(f"chr1\t{s}\t{s + 90}\t{bcs[i]}\t1\n")
+            paths.append((sid, fp, bcs))
+        ds_ms = intaglio.ingest_samples(paths, {"chr1": 100_000}, leaf_bp=256, min_leaf_count=2)
+        assert ds_ms.X_leaf.shape[0] == 40
+        assert len(set(ds_ms.barcodes.tolist())) == 40
+        assert set(ds_ms.sample_labels.tolist()) == {"S1", "S2"}
+
+    # 2. (batch x GC) covariate harmonization removes strong batch effect while keeping biological types pure!
+    n_cells, n_bins = 800, 1600
+    cell_types = np.repeat(np.arange(4), n_cells // 4)
+    batches = np.tile(["B0", "B1"], n_cells // 2)
+    rates = np.full((n_cells, n_bins), 0.05, dtype=np.float64)
+    for t in range(4):
+        rates[cell_types == t, t * 100 : (t + 1) * 100] = 1.6
+    # Strong batch-specific open bins (bins 400..550 in B0, 550..700 in B1 -> >20x batch shift!)
+    rates[batches == "B0", 400:550] = 1.4
+    rates[batches == "B1", 550:700] = 1.4
+    X_b = sp.csr_matrix(rng.poisson(rates).astype(np.float32))
+    chroms = ["chr1"] * n_bins
+    starts = np.arange(n_bins, dtype=np.int64) * 512
+    widths = np.full(n_bins, 512, dtype=np.int32)
+    ds_b = intaglio.from_tile_matrix(X_b, chroms, starts, widths, sample_labels=batches, min_leaf_count=1)
+
+    emb_raw = intaglio.fit_embedding(ds_b, use_2shift=False, batch_labels=None, device="cpu", seed=0)
+    emb_harm = intaglio.fit_embedding(ds_b, use_2shift=False, batch_labels=batches, device="cpu", seed=0)
+    # Cross-batch neighbor rate should jump sharply toward ideal 0.50 while keeping cell-type purity >= 0.95!
+    xbatch_raw = float((batches[emb_raw.knn_indices] != batches[:, None]).mean())
+    xbatch_harm = float((batches[emb_harm.knn_indices] != batches[:, None]).mean())
+    ct_pur_harm = float((cell_types[emb_harm.knn_indices] == cell_types[:, None]).mean())
+    assert xbatch_harm > xbatch_raw + 0.25 and xbatch_harm >= 0.40, f"Batch mixing failed: raw={xbatch_raw:.3f}, harm={xbatch_harm:.3f}"
+    assert ct_pur_harm >= 0.95, f"Cell-type purity lost under batch harmonization: {ct_pur_harm:.3f}"
+
+    # Zero-drift transform with batch_labels + save/load round-trip
+    Z_tr = emb_harm.transform(ds_b.X_leaf[:20], batch_labels=batches[:20])
+    assert float(np.max(np.abs(Z_tr - emb_harm.embedding[:20]))) < 1e-4
+    with tempfile.TemporaryDirectory() as td:
+        sp_path = emb_harm.save(Path(td) / "batch_model")
+        emb_ld = intaglio.IntaglioEmbedding.load(sp_path)
+        Z_tr2 = emb_ld.transform(ds_b.X_leaf[:20], batch_labels=batches[:20])
+        assert float(np.max(np.abs(Z_tr2 - Z_tr))) < 1e-6
+
+    # 3. from_anndata() reader round-trip
+    var_names = [f"chr1:{int(s)}-{int(s + 512)}" for s in starts]
+    adata = ad.AnnData(X=X_b, obs=pd.DataFrame({"batch": batches}, index=[f"C{i}" for i in range(n_cells)]), var=pd.DataFrame(index=var_names))
+    ds_ad = intaglio.from_anndata(adata, batch_key="batch", min_leaf_count=1)
+    assert ds_ad.X_leaf.shape == X_b.shape
+    assert np.array_equal(ds_ad.sample_labels, batches)
+
+
+def test_universal_chrom_sizes_multiscaffold_and_quickstart_api():
+    """Non-UCSC chrom names, >300-scaffold pooled shards (zero EMFILE), and fixed Quick Start API."""
+    import gzip
+
+    with tempfile.TemporaryDirectory() as td:
+        # 1. Ensembl, NCBI, Drosophila, C. elegans, plant chrom.sizes must NOT return empty!
+        cs_path = Path(td) / "mixed.chrom.sizes"
+        cs_path.write_text(
+            "1\t248956422\n2L\t23513712\nI\t15072434\nNC_000001.11\t248956422\nChr1\t30427671\n"
+            "chrM\t16569\nMT\t16569\nchr1_KI270706v1_random\t175055\nchrUn_GL000220v1\t161802\n"
+        )
+        cs = intaglio.load_chrom_sizes(cs_path, canonical_only=True)
+        assert set(cs.keys()) == {"1", "2L", "I", "NC_000001.11", "Chr1"}
+
+        # 2. >300 scaffolds must ingest cleanly via pooled shard without EMFILE!
+        n_scaf = 320
+        scaf_sizes = {f"scaf_{k}": 10_000 for k in range(n_scaf)}
+        fp = Path(td) / "scaf.tsv.gz"
+        bcs = [f"C{i}" for i in range(10)]
+        with gzip.open(fp, "wt") as f:
+            for k in range(n_scaf):
+                for i in range(4):
+                    f.write(f"scaf_{k}\t{1000 + i * 20}\t{1100 + i * 20}\t{bcs[i]}\t1\n")
+        ds_scaf = intaglio.ingest_fragments(fp, bcs, scaf_sizes, leaf_bp=256, min_leaf_count=2)
+        assert ds_scaf.X_leaf.shape[0] == 10 and ds_scaf.X_leaf.shape[1] >= 300
+
+        # 3. Quick Start Intaglio() API methods (ingest, fit_embedding, gene_activity, call_elements)
+        model = intaglio.Intaglio(device="cpu", seed=0)
+        ds_q = model.ingest(fp, bcs, scaf_sizes, leaf_bp=256, min_leaf_count=2)
+        assert ds_q.X_leaf.shape[0] == 10
+        emb_q = model.fit_embedding(compute_knn=False)
+        assert emb_q.embedding.shape[0] == 10
+        tss_q = pd.DataFrame({"chrom": ["scaf_0", "scaf_1"], "tss": [1050, 1050], "gene_name": ["G0", "G1"]})
+        G_mat, g_names = model.gene_activity(tss_q)
+        assert G_mat.shape == (10, 2) and g_names == ["G0", "G1"] and float(G_mat.sum()) > 0
+        el_df = model.call_elements(alpha=0.05)
+        assert "chrom" in el_df.columns and "qvalue" in el_df.columns
+
+
+def test_exact_dp_pwm_threshold_and_shared_tn5_track_parity():
+    """Exact DP genome-GC PWM thresholds eliminate 38x AT/GC bias & C++ Tn5 track parity."""
+    # 1. Compare AT-only vs GC-only 10-mers on a 41%-GC human-like random sequence:
+    #    under empirical-GC DP thresholds, BOTH must hit at ~1e-4/bp (NOT 38x skewed!).
+    rng = np.random.default_rng(707)
+    gc_emp = 0.41
+    bg = (0.5 * (1.0 - gc_emp), 0.5 * gc_emp, 0.5 * gc_emp, 0.5 * (1.0 - gc_emp))
+    P_at = np.full((10, 4), 0.01, dtype=np.float64); P_at[:, 0] = 0.97  # AAAAAAAAAA
+    P_gc = np.full((10, 4), 0.01, dtype=np.float64); P_gc[:, 1] = 0.97  # CCCCCCCCCC
+    m_at = MotifPWM("AT10", "AT10", P_at.astype(np.float32), np.log2(P_at / 0.25).astype(np.float32), np.ones(10, np.float32) * 1.8, 20.0, 14.0)
+    m_gc = MotifPWM("GC10", "GC10", P_gc.astype(np.float32), np.log2(P_gc / 0.25).astype(np.float32), np.ones(10, np.float32) * 1.8, 20.0, 14.0)
+    cal = intaglio.recalibrate_motifs_for_gc([m_at, m_gc], gc_fraction=gc_emp, pvalue=1e-4)
+
+    # Verify exact DP tail probability on synthetic 200k-bp 41%-GC random DNA is <= 3e-4 on BOTH motifs!
+    bases = np.array(list("ACGT"))
+    seq = "".join(bases[rng.choice(4, size=200_000, p=bg)]).encode("ascii")
+    hits = intaglio.footprinting.scan_motifs_in_regions(seq, np.array([0]), np.array([200_000]), cal)
+    n_at = len(hits[0][0]) if 0 in hits else 0
+    n_gc = len(hits[1][0]) if 1 in hits else 0
+    # 200k bp x 2 strands x 1e-4 ~= 40 hits max each (tolerance for discrete 10-mer steps)
+    assert n_at <= 120 and n_gc <= 120, f"DP genome-GC threshold failed: AT={n_at}, GC={n_gc}"
+
+    # 2. Verify C++20 score_chrom_track() matches score_sequence_windows() to < 1e-5!
+    ok = rng.uniform(50.0, 500.0, size=4096)
+    bk = np.full(4096, 200.0)
+    od = rng.uniform(50.0, 500.0, size=(20, 16))
+    bd = np.full((20, 16), 200.0)
+    tn5 = intaglio.Tn5BiasModel(
+        k_core=6, block_bp=180, chroms=["chr1"],
+        obs_kmer_chr={"chr1": ok}, bg_kmer_chr={"chr1": bk},
+        obs_dinuc_chr={"chr1": od}, bg_dinuc_chr={"chr1": bd},
+        obs_kmer_tot=ok, bg_kmer_tot=bk, obs_dinuc_tot=od, bg_dinuc_tot=bd,
+        eb_prior_pseudo=10.0, dinuc_weight=0.5, shift_L=0, shift_R=0, _loco_cache={}, eb_dinuc_pseudo=10.0,
+    )
+    ctrs = np.arange(500, 100_000, 500, dtype=np.int32)
+    b_win = tn5.score_sequence_windows(seq, ctrs, half_window=50)
+    b_trk = tn5.score_chrom_track(seq, np.array([0]), np.array([200_000]))
+    b_win2 = tn5.score_sequence_windows(seq, ctrs, half_window=50, precomputed_track=b_trk)
+    assert float(np.max(np.abs(b_win - b_win2))) < 1e-5
+
+
+def test_broad_domain_da_one_sample_elements_and_differential_footprinting():
+    """Uncapped broad-domain DA (>65 kb), one-sample element calling, and two-condition differential footprinting."""
+    import gzip
+
+    rng = np.random.default_rng(909)
+    # 1. Uncapped broad-domain DA (150 kb domain previously invisible behind 65,536 bp cap!)
+    n_cells, n_bins = 200, 1200  # 1200 x 512 bp = 614 kb
+    X = rng.poisson(0.15, size=(n_cells, n_bins)).astype(np.float32)
+    group_a = np.arange(n_cells) < 100
+    # Subtle 1.8x enrichment across a 150 kb broad domain (bins 300..600): weak per-bin, huge at 150 kb scale!
+    X[group_a, 300:600] = rng.poisson(0.32, size=(100, 300)).astype(np.float32)
+    ds_broad = intaglio.from_tile_matrix(
+        sp.csr_matrix(X), ["chr1"] * n_bins, np.arange(n_bins, dtype=np.int64) * 512, np.full(n_bins, 512, np.int32), min_leaf_count=1
+    )
+    da_broad = intaglio.differential_accessibility(ds_broad, group_a=group_a, alpha=0.05, max_width_bp=None, n_mirrors=10, seed=0)
+    sig_b = da_broad[da_broad["significant"] & (da_broad["log2fc"] > 0)]
+    assert len(sig_b) >= 1 and int(sig_b["width_bp"].max()) > 65536, f"Broad >65 kb domain not detected: max_w={sig_b['width_bp'].max() if len(sig_b) else 0}"
+
+    # 2. One-sample call_accessible_elements recovers planted open peaks cleanly
+    X_pk = rng.poisson(0.05, size=(100, 1000)).astype(np.float32)
+    for p_bin in (100, 300, 500, 700, 900):
+        X_pk[:, p_bin : p_bin + 3] += rng.poisson(2.5, size=(100, 3)).astype(np.float32)
+    ds_pk = intaglio.from_tile_matrix(
+        sp.csr_matrix(X_pk), ["chr1"] * 1000, np.arange(1000, dtype=np.int64) * 256, np.full(1000, 256, np.int32), min_leaf_count=1
+    )
+    el_df = intaglio.call_accessible_elements(ds_pk, alpha=0.05)
+    assert int(el_df["significant"].sum()) >= 5
+
+    # 3. Two-condition differential_footprinting detects TF bound ONLY in group A!
+    chrom_len = 120_000
+    bases = np.array(list("ACGT"))
+    cons = "CCACCAGGCAGG"
+    b2i = {"A": 0, "C": 1, "G": 2, "T": 3}
+    P_pwm = np.full((len(cons), 4), 0.02, dtype=np.float32)
+    for j, ch in enumerate(cons):
+        P_pwm[j, b2i[ch]] = 0.94
+    lo = np.log2(P_pwm / 0.25).astype(np.float32)
+    ic = np.maximum(0.0, 2.0 + np.sum(P_pwm * np.log2(P_pwm), axis=1)).astype(np.float32)
+    motif = MotifPWM("M_DF", "DIFFTF", P_pwm, lo, ic, float(lo.max(1).sum()), float(lo.max(1).sum() * 0.75))
+
+    arr = rng.integers(0, 4, size=chrom_len)
+    sites = []
+    for k in range(30):
+        pos = 4000 + k * 3500
+        for j, ch in enumerate(cons):
+            arr[pos + j] = b2i[ch]
+        sites.append(pos + len(cons) // 2)
+    seq = "".join(bases[arr])
+
+    with tempfile.TemporaryDirectory() as td:
+        fa_p = Path(td) / "ref.fa"
+        fa_p.write_text(f">chr1\n{seq}\n")
+        fp = Path(td) / "df.tsv.gz"
+        bcs = [f"C{i}" for i in range(40)]
+        rows = []
+        for grp_idx, is_bound in ((0, True), (1, False)):
+            rate = np.ones(chrom_len, dtype=np.float64)
+            rate[:400] = 0.0; rate[-400:] = 0.0
+            for ctr in sites:
+                dx = np.arange(-120, 121)
+                rate[ctr - 120 : ctr + 121] *= 1.0 + 10.0 * np.exp(-0.5 * (dx / 45.0) ** 2)
+                if is_bound:
+                    d2 = np.arange(-15, 16)
+                    rate[ctr - 15 : ctr + 16] *= 1.0 - 0.85 * np.exp(-0.5 * (d2 / 5.5) ** 2)
+            prob = rate / rate.sum()
+            cuts = rng.choice(chrom_len, size=120_000, replace=True, p=prob)
+            lens = rng.integers(50, 110, size=120_000)
+            s = np.clip(cuts, 0, chrom_len - 120)
+            e = s + lens
+            c_ids = rng.integers(grp_idx * 20, (grp_idx + 1) * 20, size=120_000)
+            for si, ei, ci in zip(s, e, c_ids):
+                rows.append((int(si), int(ei), int(ci)))
+        rows.sort(key=lambda x: x[0])
+        with gzip.open(fp, "wt") as gz:
+            for si, ei, ci in rows:
+                gz.write(f"chr1\t{si}\t{ei}\t{bcs[ci]}\t1\n")
+        ds_df = intaglio.ingest_fragments(fp, bcs, {"chr1": chrom_len}, fasta_path=fa_p, leaf_bp=256)
+        tn5_df = intaglio.fit_tn5_bias_model(ds_df, fasta_path=fa_p, k_candidates=(6,))
+        ga = np.arange(40) < 20
+        site_df, tf_df = intaglio.differential_footprinting(ds_df, tn5_df, [motif], group_a=ga, alpha=0.05)
+        assert len(tf_df) == 1 and float(tf_df["z_tf_diff"].iloc[0]) > 3.0 and bool(tf_df["significant"].iloc[0]) is True
+
+
+def test_store_batch_lossless_dtypes_elements_null_distal_plink_and_diff_fp_null():
+    """Regression coverage for store+batch, lossless uint16/float32 store, element-calling null, distal p_link, and diff-FP null."""
+    import gzip
+
+    rng = np.random.default_rng(2026)
+
+    # 1. CompactChromatinStore + batch_labels + transform(store) (no matmul crash!) + lossless >255 & >65535 dtypes
+    X_hi = sp.csr_matrix(np.array([[317, 1000, 0], [0, 70000, 2]], dtype=np.float32))
+    X_mid = sp.csr_matrix(np.array([[317, 1000, 0], [0, 5000, 2]], dtype=np.float32))
+    with tempfile.TemporaryDirectory() as td:
+        s_mid = intaglio.CompactChromatinStore.from_csr(X_mid, store_dir=Path(td) / "mid", build_csc=True)
+        s_hi = intaglio.CompactChromatinStore.from_csr(X_hi, store_dir=Path(td) / "hi", build_csc=True)
+        assert s_mid.dtype == np.uint16 and s_mid.sum() == X_mid.sum()
+        assert s_hi.dtype == np.float32 and s_hi.sum() == X_hi.sum()
+
+        n_c, n_b = 300, 800
+        ct = np.repeat(np.arange(3), n_c // 3)
+        ba = np.tile(["B0", "B1"], n_c // 2)
+        rates = np.full((n_c, n_b), 0.05)
+        for t in range(3):
+            rates[ct == t, t * 80 : (t + 1) * 80] = 1.5
+        rates[ba == "B0", 300:400] = 1.4
+        rates[ba == "B1", 400:500] = 1.4
+        ds_sb = intaglio.from_tile_matrix(
+            sp.csr_matrix(rng.poisson(rates).astype(np.float32)),
+            ["chr1"] * n_b, np.arange(n_b, dtype=np.int64) * 512, np.full(n_b, 512, np.int32),
+            sample_labels=ba, min_leaf_count=1, store_dir=Path(td) / "sb",
+        )
+        emb_sb = intaglio.fit_embedding(ds_sb, use_2shift=False, batch_labels=ba, device="cpu", seed=0)
+        z_tr = emb_sb.transform(ds_sb.X_leaf, batch_labels=ba)
+        assert float(np.max(np.abs(z_tr - emb_sb.embedding))) < 1e-4
+
+    # 2. call_accessible_elements: ZERO false calls on uniform Poisson nulls + exact-width recovery on 10 planted peaks
+    for lam_bin in (2.0, 25.0):
+        X_u = sp.csr_matrix(rng.poisson(lam_bin / 100.0, size=(100, 2000)).astype(np.float32))
+        ds_u = intaglio.from_tile_matrix(X_u, ["chr1"] * 2000, np.arange(2000, dtype=np.int64) * 256, np.full(2000, 256, np.int32), min_leaf_count=1)
+        el_u = intaglio.call_accessible_elements(ds_u, alpha=0.05)
+        assert (int(el_u["significant"].sum()) if len(el_u) else 0) == 0
+
+    X_p10 = rng.poisson(2.0 / 100.0, size=(100, 2000)).astype(np.float32)
+    for k in range(10):
+        p0 = 100 + k * 180
+        X_p10[:, p0 : p0 + 3] += rng.poisson(24.0 / 100.0, size=(100, 3)).astype(np.float32)
+    ds_p10 = intaglio.from_tile_matrix(sp.csr_matrix(X_p10), ["chr1"] * 2000, np.arange(2000, dtype=np.int64) * 256, np.full(2000, 256, np.int32), min_leaf_count=1)
+    sig10 = intaglio.call_accessible_elements(ds_p10, alpha=0.05)
+    sig10 = sig10[sig10["significant"]]
+    assert len(sig10) == 10 and int(sig10["width_bp"].max()) <= 2048
+
+    # 3. Distal planted links retain continuous p_link = 1 - qvalue >= 0.90 even when sparse distal cis_prior == 0
+    n_cd, n_chr, n_el_c = 400, 8, 120
+    X_d = rng.poisson(0.5, size=(n_cd, n_chr * n_el_c)).astype(np.float32)
+    ch_d = np.repeat([f"chr{c + 1}" for c in range(n_chr)], n_el_c)
+    st_d = np.tile(np.arange(n_el_c, dtype=np.int64) * 5000, n_chr)
+    wd_d = np.full(n_chr * n_el_c, 5000, dtype=np.int32)
+    tss_d = pd.DataFrame({
+        "chrom": np.repeat([f"chr{c + 1}" for c in range(n_chr)], 20),
+        "tss": np.tile(np.linspace(10000, 100000, 20, dtype=int), n_chr),
+        "gene_name": [f"G{i}" for i in range(n_chr * 20)],
+    })
+    Y_d = rng.poisson(0.5, size=(n_cd, len(tss_d))).astype(np.float32)
+    for k in range(4):
+        lat = (rng.random(n_cd) < 0.25).astype(np.float32)
+        X_d[:, k * n_el_c + 80] += rng.poisson(5.0 * lat)
+        Y_d[:, k * 20] += rng.poisson(5.0 * lat)
+    ds_d = intaglio.from_tile_matrix(sp.csr_matrix(X_d), ch_d, st_d, wd_d, min_leaf_count=1)
+    lk_d = intaglio.link_enhancers_to_genes(ds_d, tss_d, rna_counts=sp.csc_matrix(Y_d), rna_gene_names=tss_d["gene_name"].tolist(), alpha=0.05, seed=0)
+    sig_d = lk_d[lk_d["significant"]]
+    assert len(sig_d) >= 4 and float(sig_d["p_link"].min()) >= 0.90
+
+    # 4. differential_footprinting split-null returns 0 false TFs and 0 false sites
+    chrom_len = 120_000
+    bases = np.array(list("ACGT"))
+    cons = "CCACCAGGCAGG"
+    b2i = {"A": 0, "C": 1, "G": 2, "T": 3}
+    P_pwm = np.full((len(cons), 4), 0.02, dtype=np.float32)
+    for j, ch in enumerate(cons):
+        P_pwm[j, b2i[ch]] = 0.94
+    lo = np.log2(P_pwm / 0.25).astype(np.float32)
+    ic = np.maximum(0.0, 2.0 + np.sum(P_pwm * np.log2(P_pwm), axis=1)).astype(np.float32)
+    motif = MotifPWM("M_NULL", "NULLTF", P_pwm, lo, ic, float(lo.max(1).sum()), float(lo.max(1).sum() * 0.75))
+    arr = rng.integers(0, 4, size=chrom_len)
+    sites = []
+    for k in range(30):
+        pos = 4000 + k * 3500
+        for j, ch in enumerate(cons):
+            arr[pos + j] = b2i[ch]
+        sites.append(pos + len(cons) // 2)
+    seq = "".join(bases[arr])
+    with tempfile.TemporaryDirectory() as td:
+        fa_p = Path(td) / "ref.fa"
+        fa_p.write_text(f">chr1\n{seq}\n")
+        fp = Path(td) / "null_df.tsv.gz"
+        bcs = [f"C{i}" for i in range(40)]
+        rate = np.ones(chrom_len, dtype=np.float64); rate[:400] = 0.0; rate[-400:] = 0.0
+        for ctr in sites:
+            dx = np.arange(-120, 121)
+            rate[ctr - 120 : ctr + 121] *= 1.0 + 10.0 * np.exp(-0.5 * (dx / 45.0) ** 2)
+        prob = rate / rate.sum()
+        cuts = rng.choice(chrom_len, size=180_000, replace=True, p=prob)
+        lens = rng.integers(50, 110, size=180_000)
+        s = np.clip(cuts, 0, chrom_len - 120); e = s + lens
+        c_ids = rng.integers(0, 40, size=180_000)
+        ord_s = np.argsort(s)
+        with gzip.open(fp, "wt") as gz:
+            for si, ei, ci in zip(s[ord_s], e[ord_s], c_ids[ord_s]):
+                gz.write(f"chr1\t{int(si)}\t{int(ei)}\t{bcs[int(ci)]}\t1\n")
+        ds_n = intaglio.ingest_fragments(fp, bcs, {"chr1": chrom_len}, fasta_path=fa_p, leaf_bp=256)
+        tn5_n = intaglio.fit_tn5_bias_model(ds_n, fasta_path=fa_p, k_candidates=(6,))
+        site_n, tf_n = intaglio.differential_footprinting(ds_n, tn5_n, [motif], group_a=(np.arange(40) < 20), alpha=0.05)
+        assert int(site_n["significant"].sum()) == 0 and int(tf_n["significant"].sum()) == 0

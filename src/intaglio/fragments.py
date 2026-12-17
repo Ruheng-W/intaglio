@@ -1,18 +1,27 @@
-"""Streaming fragment ingestion, empirical fragment-length physics, and unified chromatin store."""
+"""Streaming multi-sample fragment ingestion, disk-backed stores, AnnData/BAM readers, and gene activity."""
 from __future__ import annotations
 
 import ctypes
 import gzip
 import os
+import re
+import shutil
 import tempfile
-from dataclasses import dataclass, field
+import warnings
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+import pandas as pd
 import scipy.sparse as sp
 
 from ._native import get_native_lib
+from .store import CompactChromatinStore
+
+SparseLike = Union[sp.csr_matrix, CompactChromatinStore]
 
 
 @dataclass
@@ -28,21 +37,53 @@ class FragmentPhysics:
 
 @dataclass
 class ChromatinDataset:
-    """Unified peak-free chromatin representation supporting raw fragments OR sparse tile matrices."""
-    X_leaf: sp.csr_matrix                    # (n_cells, n_active_leaves) molecule midpoint counts
+    """Unified peak-free chromatin representation supporting raw fragments, disk-backed stores, or tile matrices."""
+    X_leaf: SparseLike                       # (n_cells, n_active_leaves) CSR or CompactChromatinStore
     barcodes: np.ndarray                     # (n_cells,) cell barcode strings
     chroms: List[str]                        # ordered chromosome names
     chrom_lengths: Dict[str, int]            # chrom -> length in bp
     leaf_chrom_idx: np.ndarray               # (n_active_leaves,) int32 chrom id
-    leaf_start_bp: np.ndarray                # (n_active_leaves,) int32 genomic start bp
+    leaf_start_bp: np.ndarray                # (n_active_leaves,) int64 genomic start bp (safe for >2.14 Gb chroms)
     leaf_width_bp: np.ndarray                # (n_active_leaves,) int32 genomic width bp
     leaf_gc: np.ndarray                      # (n_active_leaves,) float32 GC fraction in [0, 1]
     cell_nfrag: np.ndarray                   # (n_cells,) float64 total kept fragments
     cell_collisions: np.ndarray              # (n_cells,) int64 diploid >2-overlap collisions
     cell_gc_moments: Optional[np.ndarray]    # (n_cells, 4) exact fragment-GC Legendre sums [1, P1, P2, P3]
     physics: FragmentPhysics
-    shard_dir: Optional[str] = None          # binary per-chrom (start, end, cell_id) shards for 1bp / RW scan
+    shard_dir: Optional[str] = None          # binary per-chrom shards for 1bp footprinting / Tn5 bias
     fasta_path: Optional[str] = None
+    sample_labels: Optional[np.ndarray] = None  # (n_cells,) sample/batch labels from multi-sample ingest
+    _temp_shard_owned: bool = False
+
+    def __post_init__(self) -> None:
+        if self._temp_shard_owned and self.shard_dir is not None:
+            self._shard_finalizer = weakref.finalize(self, shutil.rmtree, str(self.shard_dir), True)
+
+    def to_compact_store(self, store_dir: Optional[str | Path] = None, build_csc: bool = True) -> "ChromatinDataset":
+        """Convert X_leaf in-place to a disk-backed uint8 + int32 CompactChromatinStore."""
+        if not isinstance(self.X_leaf, CompactChromatinStore):
+            self.X_leaf = CompactChromatinStore.from_csr(self.X_leaf, store_dir=store_dir, build_csc=build_csc)
+        return self
+
+
+def read_chrom_shard(shard_dir: str | Path, cid: int, n_chroms: int, memmap: bool = True) -> np.ndarray:
+    """Read (n_frags, 3) int32 (start, end, cell_id) for chromosome `cid` (handles pooled scaffolds >255)."""
+    sdir = Path(shard_dir)
+    if n_chroms <= 256 or cid < 255:
+        sfile = sdir / f"chr_{cid}.bin"
+        if not sfile.exists() or sfile.stat().st_size == 0:
+            return np.zeros((0, 3), dtype=np.int32)
+        n_i32 = sfile.stat().st_size // 4
+        if memmap:
+            return np.memmap(sfile, dtype=np.int32, mode="r", shape=(n_i32 // 3, 3))
+        return np.fromfile(sfile, dtype=np.int32).reshape(-1, 3)
+    pfile = sdir / "chr_pooled.bin"
+    if not pfile.exists() or pfile.stat().st_size == 0:
+        return np.zeros((0, 3), dtype=np.int32)
+    n_i32 = pfile.stat().st_size // 4
+    arr = np.memmap(pfile, dtype=np.int32, mode="r", shape=(n_i32 // 4, 4))
+    m = arr[:, 3] == cid
+    return np.ascontiguousarray(arr[m, :3], dtype=np.int32) if np.any(m) else np.zeros((0, 3), dtype=np.int32)
 
 
 def infer_fragment_physics(len_hist: np.ndarray) -> FragmentPhysics:
@@ -54,43 +95,33 @@ def infer_fragment_physics(len_hist: np.ndarray) -> FragmentPhysics:
             nfr_mode_bp=60.0, nfr_upper_bp=120, nuc_repeat_bp=180,
             leaf_bp=256, has_nucleosome_periodicity=False, len_hist=h,
         )
-    # Smooth slightly with 11-bp triangular kernel to locate true physical modes/valleys
     ker = np.array([1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1], dtype=np.float64)
     ker /= ker.sum()
     hs = np.convolve(h, ker, mode="same")
 
-    # NFR mode in [20, 120] bp
     nfr_mode = int(20 + np.argmax(hs[20:121]))
-    # Mono-nucleosome peak candidate in [145, 240] bp
     nuc_peak = int(145 + np.argmax(hs[145:241]))
-    # Valley between NFR mode and mono-nucleosome peak
     valley_lo = min(nfr_mode + 10, 120)
     valley_hi = max(valley_lo + 5, nuc_peak - 5)
     valley = int(valley_lo + np.argmin(hs[valley_lo:valley_hi + 1]))
 
-    # Two-sided valley check + Poisson prominence z-test on the smoothed histogram (n_eff = 1/sum(ker^2)):
-    # A genuine mono-nucleosome peak (~180-200 bp) rises cleanly above BOTH the NFR-mono trough
-    # (valley) and the post-mononucleosome trough (~250-330 bp), whereas uniform/flat nulls do not.
     r_lo = min(nuc_peak + 15, hs.size - 1)
     r_hi = min(330, hs.size - 1)
     valley_r = int(r_lo + np.argmin(hs[r_lo : r_hi + 1])) if r_hi > r_lo else valley
     v_ref = max(float(hs[valley]), float(hs[valley_r]))
     n_eff_ker = 1.0 / float(np.sum(ker * ker))
     pk_val = float(hs[nuc_peak])
-    # Exact Poisson z-statistic for peak excess over the higher flanking valley (scaled by kernel n_eff)
     z_nuc = (pk_val - v_ref) / np.sqrt(max((pk_val + v_ref) / n_eff_ker, 1e-12))
     has_nuc = bool(pk_val > 1.15 * v_ref and z_nuc >= 5.0 and pk_val > 0.05 * float(hs[nfr_mode]))
     if has_nuc:
         nfr_upper = int(np.clip(valley, 80, 155))
         nuc_repeat = int(np.clip(nuc_peak, 150, 220))
     else:
-        # Unimodal naked-DNA / synthetic fragment distribution fallback: median(l)
         cdf = np.cumsum(h) / total
         med = int(np.searchsorted(cdf, 0.5))
         nfr_upper = int(np.clip(med, 60, 180))
         nuc_repeat = int(np.clip(max(med, 168), 140, 240))
 
-    # Data-driven power-of-2 leaf width anchored to ~2 * nfr_upper (128, 256, or 512 bp)
     target = 2.0 * nfr_upper
     p2 = int(2 ** np.round(np.log2(max(target, 128.0))))
     leaf_bp = int(np.clip(p2, 128, 512))
@@ -127,9 +158,6 @@ def _ingest_fragments_python_fallback(
     min_leaf_count: int,
 ) -> ChromatinDataset:
     """Pure-Python gzip fallback for ingest_fragments when no C++20 compiler/shared library is available."""
-    import gzip
-    import warnings
-
     warnings.warn(
         "INTAGLIO native C++20 core unavailable; running pure-Python fragment ingestion fallback.",
         RuntimeWarning,
@@ -165,16 +193,12 @@ def _ingest_fragments_python_fallback(
             e = int(parts[2])
             if e <= s or s < 0 or e > chr_lens[cid]:
                 continue
-            cnt = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else 1
-            if cnt < 1:
-                cnt = 1
             flen = e - s
             if flen < 1024:
                 len_hist[flen] += 1
             cell_nfrag[cell] += 1
             per_chr_frags[cid].append((s, e, cell))
 
-    # Match C++20 collision definition: fragment starting before a cell's 2nd-most-recent active end on a chrom
     for flist in per_chr_frags:
         if not flist:
             continue
@@ -196,9 +220,18 @@ def _ingest_fragments_python_fallback(
 
     if shard_dir is not None:
         os.makedirs(shard_dir, exist_ok=True)
+        n_ch = len(chrom_list)
+        pooled = []
         for cid, flist in enumerate(per_chr_frags):
-            arr = np.asarray(flist, dtype=np.int32).reshape(-1, 3) if flist else np.zeros((0, 3), dtype=np.int32)
-            arr.tofile(os.path.join(str(shard_dir), f"chr_{cid}.bin"))
+            if n_ch <= 256 or cid < 255:
+                arr = np.asarray(flist, dtype=np.int32).reshape(-1, 3) if flist else np.zeros((0, 3), dtype=np.int32)
+                arr.tofile(os.path.join(str(shard_dir), f"chr_{cid}.bin"))
+            elif flist:
+                arr = np.asarray(flist, dtype=np.int32).reshape(-1, 3)
+                pooled.append(np.column_stack([arr, np.full(arr.shape[0], cid, dtype=np.int32)]))
+        if n_ch > 256:
+            p_arr = np.vstack(pooled).astype(np.int32) if pooled else np.zeros((0, 4), dtype=np.int32)
+            p_arr.tofile(os.path.join(str(shard_dir), "chr_pooled.bin"))
 
     fa = None
     if fasta_path is not None:
@@ -210,11 +243,11 @@ def _ingest_fragments_python_fallback(
         flist = per_chr_frags[cid]
         if not flist:
             continue
-        frags = np.asarray(flist, dtype=np.int32).reshape(-1, 3)
+        frags = np.asarray(flist, dtype=np.int64).reshape(-1, 3)
         mids = frags[:, 0] + ((frags[:, 1] - frags[:, 0]) >> 1)
-        bins = (mids // lb).astype(np.int32)
+        bins = (mids // lb).astype(np.int64)
         cells = frags[:, 2].astype(np.int32)
-        n_bins_c = (chr_lens[cid] + lb - 1) // lb
+        n_bins_c = int((chr_lens[cid] + lb - 1) // lb)
         X_c = sp.coo_matrix((np.ones(frags.shape[0], dtype=np.float32), (cells, bins)), shape=(n_cells, n_bins_c)).tocsc()
         col_tot = np.asarray(X_c.sum(axis=0)).ravel()
         keep = np.flatnonzero(col_tot >= min_leaf_count)
@@ -222,7 +255,7 @@ def _ingest_fragments_python_fallback(
             continue
         csr_blocks.append(X_c[:, keep].tocsr())
         leaf_cids.append(np.full(keep.size, cid, dtype=np.int32))
-        leaf_starts.append((keep * lb).astype(np.int32))
+        leaf_starts.append((keep.astype(np.int64) * lb).astype(np.int64))
         leaf_widths.append(np.full(keep.size, lb, dtype=np.int32))
         if fa is not None and cname in fa:
             seq_b = str(fa[cname][: chr_lens[cid]]).encode("ascii")
@@ -239,7 +272,7 @@ def _ingest_fragments_python_fallback(
     else:
         X_leaf = sp.csr_matrix((n_cells, 0), dtype=np.float32)
         l_cid = np.zeros(0, dtype=np.int32)
-        l_st = np.zeros(0, dtype=np.int32)
+        l_st = np.zeros(0, dtype=np.int64)
         l_wd = np.zeros(0, dtype=np.int32)
         l_gc = np.zeros(0, dtype=np.float32)
 
@@ -261,27 +294,96 @@ def _ingest_fragments_python_fallback(
     )
 
 
+def _build_chrom_csr_streaming(
+    frags: np.ndarray,
+    n_cells: int,
+    n_bins: int,
+    actual_leaf_bp: int,
+    min_leaf_count: int,
+    bin_totals: np.ndarray,
+    block_frags: int = 20_000_000,
+) -> Tuple[Optional[sp.csr_matrix], np.ndarray]:
+    """Build per-chromosome active-leaf CSR in bounded-RAM blocks (never allocates 37 GB on chr1)."""
+    active_bins = np.flatnonzero(bin_totals >= min_leaf_count).astype(np.int64)
+    if active_bins.size == 0:
+        return None, active_bins
+    remap = np.full(n_bins, -1, dtype=np.int32)
+    remap[active_bins] = np.arange(active_bins.size, dtype=np.int32)
+    n_f = frags.shape[0]
+    n_act = int(active_bins.size)
+
+    if n_f <= block_frags:
+        mids = frags[:, 0].astype(np.int64) + ((frags[:, 1].astype(np.int64) - frags[:, 0].astype(np.int64)) >> 1)
+        b_ids = mids // actual_leaf_bp
+        valid = (b_ids >= 0) & (b_ids < n_bins)
+        cols = np.full(n_f, -1, dtype=np.int32)
+        cols[valid] = remap[b_ids[valid]]
+        keep = cols >= 0
+        if not np.any(keep):
+            return None, np.zeros(0, dtype=np.int64)
+        mat = sp.coo_matrix(
+            (np.ones(int(keep.sum()), dtype=np.float32), (frags[keep, 2], cols[keep])),
+            shape=(n_cells, n_act),
+        ).tocsr()
+        return mat, active_bins
+
+    acc = sp.csr_matrix((n_cells, n_act), dtype=np.float32)
+    for f0 in range(0, n_f, block_frags):
+        f1 = min(n_f, f0 + block_frags)
+        fb = frags[f0:f1]
+        mids = fb[:, 0].astype(np.int64) + ((fb[:, 1].astype(np.int64) - fb[:, 0].astype(np.int64)) >> 1)
+        b_ids = mids // actual_leaf_bp
+        valid = (b_ids >= 0) & (b_ids < n_bins)
+        cols = np.full(f1 - f0, -1, dtype=np.int32)
+        cols[valid] = remap[b_ids[valid]]
+        keep = cols >= 0
+        if np.any(keep):
+            acc = acc + sp.coo_matrix(
+                (np.ones(int(keep.sum()), dtype=np.float32), (fb[keep, 2], cols[keep])),
+                shape=(n_cells, n_act),
+            ).tocsr()
+    return acc, active_bins
+
+
 def ingest_fragments(
     frag_path: str | Path,
     barcodes: Sequence[str],
     chrom_sizes: Dict[str, int],
     fasta_path: Optional[str | Path] = None,
     shard_dir: Optional[str | Path] = None,
+    store_dir: Optional[str | Path] = None,
     leaf_bp: Optional[int] = None,
     min_leaf_count: int = 2,
 ) -> ChromatinDataset:
-    """Stream raw fragments.tsv.gz directly into INTAGLIO's peak-free ChromatinDataset (C++20/OpenMP with Python fallback)."""
+    """Stream raw fragments.tsv.gz into INTAGLIO's peak-free ChromatinDataset (C++20/OpenMP with Python fallback).
+
+    Set `store_dir` to serialize X_leaf directly into a compact uint8+int32 memory-mapped CompactChromatinStore.
+    """
+    max_clen = max((int(v) for v in chrom_sizes.values()), default=0)
+    if max_clen >= (1 << 31):
+        # Guard against silent 32-bit coordinate wrap in int32 binary shards (>2.147 Gb chroms use 64-bit Python path)
+        warnings.warn(
+            f"Chromosome length {max_clen:,} bp >= 2^31; routing through 64-bit coordinate ingestion path.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        ds = _ingest_fragments_python_fallback(
+            frag_path=frag_path, barcodes=barcodes, chrom_sizes=chrom_sizes,
+            fasta_path=fasta_path, shard_dir=None, leaf_bp=leaf_bp, min_leaf_count=min_leaf_count,
+        )
+        if store_dir is not None:
+            ds.to_compact_store(store_dir=store_dir, build_csc=True)
+        return ds
+
     lib = get_native_lib()
     if lib is None:
-        return _ingest_fragments_python_fallback(
-            frag_path=frag_path,
-            barcodes=barcodes,
-            chrom_sizes=chrom_sizes,
-            fasta_path=fasta_path,
-            shard_dir=shard_dir,
-            leaf_bp=leaf_bp,
-            min_leaf_count=min_leaf_count,
+        ds = _ingest_fragments_python_fallback(
+            frag_path=frag_path, barcodes=barcodes, chrom_sizes=chrom_sizes,
+            fasta_path=fasta_path, shard_dir=shard_dir, leaf_bp=leaf_bp, min_leaf_count=min_leaf_count,
         )
+        if store_dir is not None:
+            ds.to_compact_store(store_dir=store_dir, build_csc=True)
+        return ds
 
     bc_arr = np.asarray(barcodes, dtype=str)
     n_cells = len(bc_arr)
@@ -289,7 +391,8 @@ def ingest_fragments(
     n_chroms = len(chroms)
     chrom_lens = np.array([chrom_sizes[c] for c in chroms], dtype=np.int64)
 
-    if shard_dir is None:
+    temp_shard_owned = shard_dir is None
+    if temp_shard_owned:
         shard_dir = tempfile.mkdtemp(prefix="intaglio_shards_")
     else:
         os.makedirs(shard_dir, exist_ok=True)
@@ -298,7 +401,6 @@ def ingest_fragments(
     bc_flat = ("\0".join(bc_arr.tolist()) + "\0").encode("utf-8")
     chr_flat = ("\0".join(chroms) + "\0").encode("utf-8")
 
-    # Pass 1: streaming C++20/zlib ingestion -> length histogram, cell totals, collisions, binary chrom shards
     provisional_leaf = int(leaf_bp or 256)
     chrom_offsets = np.zeros(n_chroms, dtype=np.int64)
     for c_i in range(1, n_chroms):
@@ -323,35 +425,27 @@ def ingest_fragments(
         shard_dir_str.encode("utf-8"),
     )
     if n_kept < 0:
+        if temp_shard_owned:
+            shutil.rmtree(shard_dir_str, ignore_errors=True)
         raise RuntimeError(f"intaglio_stream_fragments_to_bins failed with code {n_kept}")
 
     physics = infer_fragment_physics(len_hist)
     actual_leaf_bp = int(leaf_bp if leaf_bp is not None else physics.leaf_bp)
     physics.leaf_bp = actual_leaf_bp
 
-    # Optional FASTA reader for exact fragment-GC moments & leaf GC
     fa = None
     if fasta_path is not None:
         import pyfaidx
         fa = pyfaidx.Fasta(str(fasta_path))
 
     cell_gc_sums = np.zeros((n_cells, 4), dtype=np.float64) if fa is not None else None
-
-    # Pass 2: build active-leaf CSR across chromosomes + exact per-cell fragment-GC Legendre moments
-    leaf_chrom_list = []
-    leaf_start_list = []
-    leaf_gc_list = []
-    csr_blocks = []
+    leaf_chrom_list, leaf_start_list, leaf_gc_list, csr_blocks = [], [], [], []
 
     for cid, cname in enumerate(chroms):
-        sfile = Path(shard_dir_str) / f"chr_{cid}.bin"
-        if not sfile.exists() or sfile.stat().st_size == 0:
-            continue
-        raw = np.fromfile(sfile, dtype=np.int32)
-        if raw.size == 0:
-            continue
-        frags = raw.reshape(-1, 3)
+        frags = read_chrom_shard(shard_dir_str, cid, n_chroms, memmap=True)
         n_f = frags.shape[0]
+        if n_f == 0:
+            continue
         clen = int(chrom_lens[cid])
         n_bins = int((clen + actual_leaf_bp - 1) // actual_leaf_bp)
         bin_totals = np.zeros(n_bins, dtype=np.int64)
@@ -369,61 +463,49 @@ def ingest_fragments(
             if cell_gc_sums is not None
             else ctypes.POINTER(ctypes.c_double)()
         )
-        lib.intaglio_shard_gc_and_bin_counts(
-            frags.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            ctypes.c_int64(n_f),
-            seq_ptr,
-            ctypes.c_int64(len(seq_bytes) if seq_bytes is not None else 0),
-            ctypes.c_int32(actual_leaf_bp),
-            ctypes.c_int32(n_bins),
-            ctypes.c_int32(n_cells),
-            bin_totals.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            gc_ptr,
+        # Process memmapped shard in bounded chunks (<= 20M frags = 240 MB)
+        for f0 in range(0, n_f, 20_000_000):
+            f1 = min(n_f, f0 + 20_000_000)
+            fb = np.ascontiguousarray(frags[f0:f1], dtype=np.int32)
+            lib.intaglio_shard_gc_and_bin_counts(
+                fb.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_int64(fb.shape[0]),
+                seq_ptr,
+                ctypes.c_int64(len(seq_bytes) if seq_bytes is not None else 0),
+                ctypes.c_int32(actual_leaf_bp),
+                ctypes.c_int32(n_bins),
+                ctypes.c_int32(n_cells),
+                bin_totals.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                gc_ptr,
+            )
+
+        mat_c, active_bins = _build_chrom_csr_streaming(
+            frags, n_cells, n_bins, actual_leaf_bp, min_leaf_count, bin_totals
         )
-
-        active_bins = np.flatnonzero(bin_totals >= min_leaf_count).astype(np.int32)
-        if active_bins.size == 0:
+        if mat_c is None or active_bins.size == 0:
             continue
-
-        # Map original bin id -> compact active local column id
-        remap = np.full(n_bins, -1, dtype=np.int32)
-        remap[active_bins] = np.arange(active_bins.size, dtype=np.int32)
-
-        mids = frags[:, 0] + ((frags[:, 1] - frags[:, 0]) >> 1)
-        b_ids = mids // actual_leaf_bp
-        valid = (b_ids >= 0) & (b_ids < n_bins)
-        cols = np.full(n_f, -1, dtype=np.int32)
-        cols[valid] = remap[b_ids[valid]]
-        keep = cols >= 0
-        if not np.any(keep):
-            continue
-
-        rows_c = frags[keep, 2]
-        cols_c = cols[keep]
-        # COO -> CSR sums duplicate molecule midpoints in same leaf bin cleanly
-        mat_c = sp.coo_matrix(
-            (np.ones(rows_c.size, dtype=np.float32), (rows_c, cols_c)),
-            shape=(n_cells, int(active_bins.size)),
-        ).tocsr()
         csr_blocks.append(mat_c)
-
         leaf_chrom_list.append(np.full(active_bins.size, cid, dtype=np.int32))
-        leaf_start_list.append((active_bins.astype(np.int64) * actual_leaf_bp).astype(np.int32))
+        leaf_start_list.append((active_bins.astype(np.int64) * actual_leaf_bp).astype(np.int64))
         if seq_bytes is not None:
             leaf_gc_list.append(_compute_leaf_gc_from_seq(seq_bytes, active_bins, actual_leaf_bp))
         else:
             leaf_gc_list.append(np.full(active_bins.size, 0.5, dtype=np.float32))
 
     if not csr_blocks:
+        if temp_shard_owned:
+            shutil.rmtree(shard_dir_str, ignore_errors=True)
         raise RuntimeError("No active genomic leaves found after fragment ingestion.")
 
-    X_leaf = sp.hstack(csr_blocks, format="csr").astype(np.float32)
+    X_leaf: SparseLike = sp.hstack(csr_blocks, format="csr")
+    if X_leaf.dtype != np.float32:
+        X_leaf = X_leaf.astype(np.float32)
     leaf_chrom_idx = np.concatenate(leaf_chrom_list)
     leaf_start_bp = np.concatenate(leaf_start_list)
     leaf_width_bp = np.full(leaf_chrom_idx.size, actual_leaf_bp, dtype=np.int32)
     leaf_gc = np.concatenate(leaf_gc_list)
 
-    return ChromatinDataset(
+    ds = ChromatinDataset(
         X_leaf=X_leaf,
         barcodes=bc_arr,
         chroms=chroms,
@@ -438,7 +520,157 @@ def ingest_fragments(
         physics=physics,
         shard_dir=shard_dir_str,
         fasta_path=str(fasta_path) if fasta_path is not None else None,
+        _temp_shard_owned=temp_shard_owned,
     )
+    if store_dir is not None:
+        ds.to_compact_store(store_dir=store_dir, build_csc=True)
+    return ds
+
+
+def ingest_samples(
+    samples: Sequence[Tuple[str, str | Path, Sequence[str]]],
+    chrom_sizes: Dict[str, int],
+    fasta_path: Optional[str | Path] = None,
+    shard_dir: Optional[str | Path] = None,
+    store_dir: Optional[str | Path] = None,
+    leaf_bp: Optional[int] = None,
+    min_leaf_count: int = 2,
+    max_workers: int = 4,
+) -> ChromatinDataset:
+    """Ingest multiple samples [(sample_id, frag_path, barcodes), ...] in parallel with barcode prefixing.
+
+    Handles colliding 10x barcodes across samples seamlessly, aligns leaves onto one unified genome
+    coordinate space, merges per-chrom binary shards, and populates `dataset.sample_labels`.
+    """
+    if not samples:
+        raise ValueError("samples must be a non-empty sequence of (sample_id, frag_path, barcodes).")
+    if len(samples) == 1:
+        sid, fpath, bcs = samples[0]
+        ds = ingest_fragments(
+            fpath, bcs, chrom_sizes, fasta_path=fasta_path, shard_dir=shard_dir,
+            store_dir=store_dir, leaf_bp=leaf_bp, min_leaf_count=min_leaf_count,
+        )
+        ds.barcodes = np.array([f"{sid}#{b}" for b in ds.barcodes], dtype=str)
+        ds.sample_labels = np.array([str(sid)] * ds.barcodes.size, dtype=str)
+        return ds
+
+    temp_shard_owned = shard_dir is None
+    base_shard = Path(tempfile.mkdtemp(prefix="intaglio_multi_shards_")) if temp_shard_owned else Path(shard_dir)
+    base_shard.mkdir(parents=True, exist_ok=True)
+    fixed_lb = int(leaf_bp or 256)
+
+    def _one(idx_item):
+        i, (sid, fpath, bcs) = idx_item
+        s_sub = base_shard / f"_s{i}"
+        ds_i = ingest_fragments(
+            fpath, bcs, chrom_sizes, fasta_path=fasta_path, shard_dir=s_sub,
+            leaf_bp=fixed_lb, min_leaf_count=1,
+        )
+        return i, str(sid), ds_i, s_sub
+
+    n_w = min(max_workers, len(samples))
+    per_sample = [None] * len(samples)
+    with ThreadPoolExecutor(max_workers=n_w) as ex:
+        for i, sid, ds_i, s_sub in ex.map(_one, enumerate(samples)):
+            per_sample[i] = (sid, ds_i, s_sub)
+
+    chroms = list(chrom_sizes.keys())
+    n_chroms = len(chroms)
+
+    # Merge barcodes, sample_labels, cell stats, len_hist, and align leaf columns onto union active keys
+    all_bcs, all_samps, all_nfrag, all_coll = [], [], [], []
+    len_hist = np.zeros(1024, dtype=np.int64)
+    gc_mom_list = []
+    has_gc_mom = all(item[1].cell_gc_moments is not None for item in per_sample)
+
+    # Union leaf keys = (cid << 40) | (start_bp // fixed_lb)
+    key_sets = []
+    for sid, ds_i, _ in per_sample:
+        all_bcs.append(np.array([f"{sid}#{b}" for b in ds_i.barcodes], dtype=str))
+        all_samps.append(np.array([str(sid)] * ds_i.barcodes.size, dtype=str))
+        all_nfrag.append(ds_i.cell_nfrag)
+        all_coll.append(ds_i.cell_collisions)
+        len_hist += ds_i.physics.len_hist.astype(np.int64)
+        if has_gc_mom:
+            gc_mom_list.append(ds_i.cell_gc_moments)
+        k_i = (ds_i.leaf_chrom_idx.astype(np.int64) << 40) | (ds_i.leaf_start_bp.astype(np.int64) // fixed_lb)
+        key_sets.append(k_i)
+
+    union_keys = np.unique(np.concatenate(key_sets))
+    n_union = int(union_keys.size)
+    union_gc = np.full(n_union, 0.5, dtype=np.float32)
+
+    aligned_blocks = []
+    for (sid, ds_i, _), k_i in zip(per_sample, key_sets):
+        pos = np.searchsorted(union_keys, k_i)
+        union_gc[pos] = ds_i.leaf_gc
+        Xi = ds_i.X_leaf.tocsr() if not sp.isspmatrix_csr(ds_i.X_leaf) else ds_i.X_leaf
+        new_idx = pos[Xi.indices].astype(np.int32)
+        aligned_blocks.append(sp.csr_matrix((Xi.data, new_idx, Xi.indptr), shape=(Xi.shape[0], n_union)))
+
+    X_all = sp.vstack(aligned_blocks, format="csr")
+    col_tot = np.asarray(X_all.sum(axis=0)).ravel()
+    keep = col_tot >= min_leaf_count
+    if not np.any(keep):
+        keep = col_tot > 0
+    X_all = X_all[:, keep].tocsr()
+    kept_keys = union_keys[keep]
+    leaf_cids = (kept_keys >> 40).astype(np.int32)
+    leaf_starts = ((kept_keys & ((1 << 40) - 1)) * fixed_lb).astype(np.int64)
+    leaf_widths = np.full(kept_keys.size, fixed_lb, dtype=np.int32)
+    leaf_gc = union_gc[keep]
+
+    # Merge binary shards with offset cell IDs so footprinting/Tn5 works seamlessly across all samples!
+    cell_off = 0
+    offsets = []
+    for _, ds_i, _ in per_sample:
+        offsets.append(cell_off)
+        cell_off += ds_i.barcodes.size
+
+    n_direct = n_chroms if n_chroms <= 256 else 255
+    for cid in range(n_direct):
+        out_f = base_shard / f"chr_{cid}.bin"
+        with open(out_f, "wb") as fout:
+            for (_, _, s_sub), off_c in zip(per_sample, offsets):
+                sf = s_sub / f"chr_{cid}.bin"
+                if sf.exists() and sf.stat().st_size > 0:
+                    arr = np.fromfile(sf, dtype=np.int32).reshape(-1, 3).copy()
+                    arr[:, 2] += off_c
+                    arr.tofile(fout)
+    if n_chroms > 256:
+        with open(base_shard / "chr_pooled.bin", "wb") as fout:
+            for (_, _, s_sub), off_c in zip(per_sample, offsets):
+                sf = s_sub / "chr_pooled.bin"
+                if sf.exists() and sf.stat().st_size > 0:
+                    arr = np.fromfile(sf, dtype=np.int32).reshape(-1, 4).copy()
+                    arr[:, 2] += off_c
+                    arr.tofile(fout)
+    for _, _, s_sub in per_sample:
+        shutil.rmtree(s_sub, ignore_errors=True)
+
+    physics = infer_fragment_physics(len_hist)
+    physics.leaf_bp = fixed_lb
+    ds_out = ChromatinDataset(
+        X_leaf=X_all,
+        barcodes=np.concatenate(all_bcs),
+        chroms=chroms,
+        chrom_lengths=dict(chrom_sizes),
+        leaf_chrom_idx=leaf_cids,
+        leaf_start_bp=leaf_starts,
+        leaf_width_bp=leaf_widths,
+        leaf_gc=leaf_gc,
+        cell_nfrag=np.concatenate(all_nfrag).astype(np.float64),
+        cell_collisions=np.concatenate(all_coll).astype(np.int64),
+        cell_gc_moments=np.vstack(gc_mom_list) if has_gc_mom else None,
+        physics=physics,
+        shard_dir=str(base_shard),
+        fasta_path=str(fasta_path) if fasta_path is not None else None,
+        sample_labels=np.concatenate(all_samps),
+        _temp_shard_owned=temp_shard_owned,
+    )
+    if store_dir is not None:
+        ds_out.to_compact_store(store_dir=store_dir, build_csc=True)
+    return ds_out
 
 
 def from_tile_matrix(
@@ -448,17 +680,17 @@ def from_tile_matrix(
     widths_per_feature: Sequence[int],
     barcodes: Optional[Sequence[str]] = None,
     feature_gc: Optional[np.ndarray] = None,
+    sample_labels: Optional[Sequence[str]] = None,
     min_leaf_count: int = 2,
+    store_dir: Optional[str | Path] = None,
 ) -> ChromatinDataset:
     """Wrap any sparse cell x tile/region matrix directly into INTAGLIO's peak-free ChromatinDataset."""
-    X_csr = sp.csr_matrix(X, dtype=np.float32)
+    X_csr = X.tocsr() if not sp.isspmatrix_csr(X) else X
+    if X_csr.dtype != np.float32:
+        X_csr = X_csr.astype(np.float32)
     n_cells, n_feat = X_csr.shape
-    if barcodes is None:
-        bc_arr = np.array([f"cell_{i}" for i in range(n_cells)], dtype=str)
-    else:
-        bc_arr = np.asarray(barcodes, dtype=str)
+    bc_arr = np.array([f"cell_{i}" for i in range(n_cells)], dtype=str) if barcodes is None else np.asarray(barcodes, dtype=str)
 
-    # Sort features strictly by (chrom, start) so dyadic multiscale tree respects genome order
     chr_arr = np.asarray(chroms_per_feature, dtype=str)
     st_arr = np.asarray(starts_per_feature, dtype=np.int64)
     wd_arr = np.asarray(widths_per_feature, dtype=np.int32)
@@ -482,18 +714,16 @@ def from_tile_matrix(
     order = np.lexsort((st_arr, cid_arr))
     X_csr = X_csr[:, order].tocsr()
     cid_arr = cid_arr[order]
-    st_arr = st_arr[order].astype(np.int32)
+    st_arr = st_arr[order].astype(np.int64)
     wd_arr = wd_arr[order].astype(np.int32)
     gc_arr = gc_arr[order].astype(np.float32)
 
     chrom_lengths = {}
     for i, c in enumerate(uniq_chroms):
         m = cid_arr == i
-        chrom_lengths[c] = int((st_arr[m] + wd_arr[m]).max()) if np.any(m) else 0
+        chrom_lengths[c] = int((st_arr[m] + wd_arr[m].astype(np.int64)).max()) if np.any(m) else 0
 
     cell_nfrag = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64)
-
-    # Compute exact tile-GC Legendre moments per cell from X_csr and gc_arr
     x_gc = 2.0 * gc_arr.astype(np.float64) - 1.0
     P_gc = np.column_stack([
         np.ones_like(x_gc),
@@ -513,7 +743,7 @@ def from_tile_matrix(
         len_hist=np.zeros(1024, dtype=np.float64),
     )
 
-    return ChromatinDataset(
+    ds = ChromatinDataset(
         X_leaf=X_csr,
         barcodes=bc_arr,
         chroms=uniq_chroms,
@@ -528,4 +758,194 @@ def from_tile_matrix(
         physics=physics,
         shard_dir=None,
         fasta_path=None,
+        sample_labels=np.asarray(sample_labels, dtype=str) if sample_labels is not None else None,
     )
+    if store_dir is not None:
+        ds.to_compact_store(store_dir=store_dir, build_csc=True)
+    return ds
+
+
+_REGION_RE = re.compile(r"^([^:]+):(\d+)-(\d+)$")
+_DASH_REGION_RE = re.compile(r"^(.+)-(\d+)-(\d+)$")
+
+
+def from_anndata(
+    adata_or_path,
+    batch_key: Optional[str] = None,
+    gc_key: Optional[str] = None,
+    min_leaf_count: int = 2,
+    store_dir: Optional[str | Path] = None,
+) -> ChromatinDataset:
+    """Import a SnapATAC2 / Muon / Scanpy AnnData (or .h5ad path) directly into a ChromatinDataset."""
+    if isinstance(adata_or_path, (str, Path)):
+        import anndata as ad
+        adata = ad.read_h5ad(str(adata_or_path))
+    else:
+        adata = adata_or_path
+
+    var = adata.var
+    if {"chrom", "start", "end"}.issubset(var.columns):
+        chroms = var["chrom"].astype(str).tolist()
+        starts = var["start"].to_numpy(dtype=np.int64)
+        ends = var["end"].to_numpy(dtype=np.int64)
+    else:
+        chroms, starts_l, ends_l = [], [], []
+        for vn in adata.var_names.astype(str):
+            m = _REGION_RE.match(vn) or _DASH_REGION_RE.match(vn)
+            if not m:
+                raise ValueError(f"Cannot parse genomic coordinates from var_name {vn!r}; supply var['chrom','start','end'].")
+            chroms.append(m.group(1))
+            starts_l.append(int(m.group(2)))
+            ends_l.append(int(m.group(3)))
+        starts = np.array(starts_l, dtype=np.int64)
+        ends = np.array(ends_l, dtype=np.int64)
+
+    widths = np.maximum(ends - starts, 1).astype(np.int32)
+    gc = var[gc_key].to_numpy(dtype=np.float32) if (gc_key is not None and gc_key in var.columns) else None
+    samps = adata.obs[batch_key].astype(str).to_numpy() if (batch_key is not None and batch_key in adata.obs.columns) else None
+    X = adata.X if sp.issparse(adata.X) else sp.csr_matrix(adata.X)
+    return from_tile_matrix(
+        X=X,
+        chroms_per_feature=chroms,
+        starts_per_feature=starts,
+        widths_per_feature=widths,
+        barcodes=adata.obs_names.astype(str).tolist(),
+        feature_gc=gc,
+        sample_labels=samps,
+        min_leaf_count=min_leaf_count,
+        store_dir=store_dir,
+    )
+
+
+def from_bam(
+    bam_path: str | Path,
+    chrom_sizes: Dict[str, int],
+    barcode_tag: Optional[str] = "CB",
+    barcodes: Optional[Sequence[str]] = None,
+    fasta_path: Optional[str | Path] = None,
+    shard_dir: Optional[str | Path] = None,
+    store_dir: Optional[str | Path] = None,
+    min_mapq: int = 30,
+    min_leaf_count: int = 2,
+) -> ChromatinDataset:
+    """Convert a paired-end ATAC-seq BAM (single-cell via CB tag, or bulk with barcode_tag=None) to ChromatinDataset."""
+    try:
+        import pysam
+    except ImportError as exc:
+        raise ImportError("from_bam() requires `pysam` (pip install pysam).") from exc
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="intaglio_bam_"))
+    frag_tmp = tmp_dir / "bam_fragments.tsv.gz"
+    bc_set = set(str(b) for b in barcodes) if barcodes is not None else None
+    seen_bcs: set[str] = set()
+    try:
+        with pysam.AlignmentFile(str(bam_path), "rb") as bam, gzip.open(frag_tmp, "wt", compresslevel=1) as out:
+            for r in bam.fetch(until_eof=True):
+                if r.is_unmapped or r.mate_is_unmapped or not r.is_proper_pair or not r.is_read1:
+                    continue
+                if r.is_secondary or r.is_supplementary or r.is_duplicate or r.mapping_quality < min_mapq:
+                    continue
+                cname = r.reference_name
+                if cname not in chrom_sizes:
+                    continue
+                tlen = r.template_length
+                if tlen == 0:
+                    continue
+                s = r.reference_start if tlen > 0 else r.next_reference_start
+                e = s + abs(tlen)
+                if s < 0 or e <= s or e > chrom_sizes[cname]:
+                    continue
+                if barcode_tag is None:
+                    bc = "BULK"
+                else:
+                    if not r.has_tag(barcode_tag):
+                        continue
+                    bc = str(r.get_tag(barcode_tag))
+                if bc_set is not None and bc not in bc_set:
+                    continue
+                seen_bcs.add(bc)
+                out.write(f"{cname}\t{s}\t{e}\t{bc}\t1\n")
+        final_bcs = list(barcodes) if barcodes is not None else sorted(seen_bcs)
+        return ingest_fragments(
+            frag_tmp, final_bcs, chrom_sizes, fasta_path=fasta_path,
+            shard_dir=shard_dir, store_dir=store_dir, min_leaf_count=min_leaf_count,
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def compute_gene_activity(
+    dataset: ChromatinDataset,
+    tss_df: pd.DataFrame,
+    upstream_bp: int = 2000,
+    downstream_bp: int = 500,
+    include_gene_body: bool = True,
+    decay_bp: float = 5000.0,
+) -> Tuple[sp.csr_matrix, List[str]]:
+    """Compute sparse peak-free gene-activity score matrix via one sparse multiply X_leaf @ M_gene.
+
+    Supports both pure promoter windows [tss - upstream_bp, tss + downstream_bp] and ArchR-style
+    exponentially distance-weighted gene-body + promoter accumulation (when gene_start/gene_end exist).
+    """
+    n_cells, n_leaves = dataset.X_leaf.shape
+    chr_to_cid = {c: i for i, c in enumerate(dataset.chroms)}
+    chr_l = {}
+    for cid in range(len(dataset.chroms)):
+        lidx = np.flatnonzero(dataset.leaf_chrom_idx == cid)
+        if lidx.size > 0:
+            st_c = dataset.leaf_start_bp[lidx].astype(np.int64)
+            ord_c = np.argsort(st_c)
+            lidx = lidx[ord_c]
+            st_c = st_c[ord_c]
+            en_c = st_c + dataset.leaf_width_bp[lidx].astype(np.int64)
+            mid_c = st_c + ((en_c - st_c) >> 1)
+            chr_l[cid] = (lidx, st_c, np.maximum.accumulate(en_c), mid_c)
+
+    has_body = include_gene_body and {"gene_start", "gene_end"}.issubset(tss_df.columns)
+    has_strand = "strand" in tss_df.columns
+    rows_m, cols_m, vals_m = [], [], []
+    gene_names: List[str] = []
+
+    for row in tss_df.itertuples(index=False):
+        ch = str(row.chrom)
+        if ch not in chr_to_cid or chr_to_cid[ch] not in chr_l:
+            continue
+        cid = chr_to_cid[ch]
+        lidx, st_c, pmax_e, mid_c = chr_l[cid]
+        tpos = int(row.tss)
+        strand = str(getattr(row, "strand", "+")) if has_strand else "+"
+        if has_body:
+            gs = int(row.gene_start)
+            ge = int(row.gene_end)
+            w_lo = min(gs, tpos - upstream_bp) if strand == "+" else min(gs, tpos - downstream_bp)
+            w_hi = max(ge, tpos + downstream_bp) if strand == "+" else max(ge, tpos + upstream_bp)
+        else:
+            w_lo = tpos - (upstream_bp if strand == "+" else downstream_bp)
+            w_hi = tpos + (downstream_bp if strand == "+" else upstream_bp)
+
+        i0 = int(np.searchsorted(pmax_e, w_lo, side="right"))
+        i1 = int(np.searchsorted(st_c, w_hi, side="left"))
+        if i1 <= i0:
+            continue
+        gid = len(gene_names)
+        gene_names.append(str(row.gene_name))
+        dists = np.abs(mid_c[i0:i1] - tpos).astype(np.float64)
+        w = np.exp(-dists / max(float(decay_bp), 1.0)) if has_body else np.ones(i1 - i0, dtype=np.float64)
+        rows_m.append(lidx[i0:i1].astype(np.int32))
+        cols_m.append(np.full(i1 - i0, gid, dtype=np.int32))
+        vals_m.append(w.astype(np.float32))
+
+    if not gene_names:
+        return sp.csr_matrix((n_cells, 0), dtype=np.float32), []
+
+    M_gene = sp.csc_matrix(
+        (np.concatenate(vals_m), (np.concatenate(rows_m), np.concatenate(cols_m))),
+        shape=(n_leaves, len(gene_names)),
+        dtype=np.float32,
+    )
+    if isinstance(dataset.X_leaf, CompactChromatinStore):
+        blocks = [(Xc @ M_gene).tocsr() for _, _, Xc in dataset.X_leaf.iter_row_chunks(32768, dtype=np.float32)]
+        G = sp.vstack(blocks, format="csr").astype(np.float32)
+    else:
+        G = (dataset.X_leaf @ M_gene).tocsr().astype(np.float32)
+    return G, gene_names

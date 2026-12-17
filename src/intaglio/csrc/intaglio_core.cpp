@@ -152,14 +152,30 @@ int64_t intaglio_stream_fragments_to_bins(
     }
 
     bool write_shards = (out_bin_dir != nullptr && out_bin_dir[0] != '\0');
-    std::vector<FILE*> shard_files(n_chroms, nullptr);
-    std::vector<std::vector<int32_t>> shard_bufs(n_chroms);
+    const int32_t n_direct = (n_chroms <= 256) ? n_chroms : 255;
+    const bool has_pooled = (n_chroms > 256);
+    std::vector<FILE*> shard_files(n_direct, nullptr);
+    std::vector<std::vector<int32_t>> shard_bufs(n_direct);
+    FILE* pooled_file = nullptr;
+    std::vector<int32_t> pooled_buf;
     if (write_shards) {
-        for (int32_t c = 0; c < n_chroms; ++c) {
+        for (int32_t c = 0; c < n_direct; ++c) {
             std::string fpath = std::string(out_bin_dir) + "/chr_" + std::to_string(c) + ".bin";
             shard_files[c] = std::fopen(fpath.c_str(), "wb");
-            if (!shard_files[c]) { for (int32_t j = 0; j < c; ++j) if (shard_files[j]) std::fclose(shard_files[j]); return -2; }
-            shard_bufs[c].reserve(3 * 65536);
+            if (!shard_files[c]) {
+                for (int32_t j = 0; j < c; ++j) { if (shard_files[j]) std::fclose(shard_files[j]); }
+                return -2;
+            }
+            shard_bufs[c].reserve(3 * 16384);
+        }
+        if (has_pooled) {
+            std::string ppath = std::string(out_bin_dir) + "/chr_pooled.bin";
+            pooled_file = std::fopen(ppath.c_str(), "wb");
+            if (!pooled_file) {
+                for (int32_t j = 0; j < n_direct; ++j) { if (shard_files[j]) std::fclose(shard_files[j]); }
+                return -2;
+            }
+            pooled_buf.reserve(4 * 16384);
         }
     }
 
@@ -170,7 +186,8 @@ int64_t intaglio_stream_fragments_to_bins(
 
     gzFile gz = gzopen(frag_path, "rb");
     if (!gz) {
-        for (FILE* f : shard_files) if (f) std::fclose(f);
+        for (FILE* f : shard_files) { if (f) std::fclose(f); }
+            if (pooled_file) std::fclose(pooled_file);
         return -1;
     }
     gzbuffer(gz, 1 << 20); // 1 MB zlib internal buffer
@@ -189,7 +206,8 @@ int64_t intaglio_stream_fragments_to_bins(
         int nread = gzread(gz, buf.data(), static_cast<unsigned>(BUF_SZ));
         if (nread < 0) {
             gzclose(gz);
-            for (FILE* f : shard_files) if (f) std::fclose(f);
+            for (FILE* f : shard_files) { if (f) std::fclose(f); }
+            if (pooled_file) std::fclose(pooled_file);
             return -3;
         }
         if (nread == 0) break;
@@ -258,13 +276,24 @@ int64_t intaglio_stream_fragments_to_bins(
                                             end2[cell] = -1;
                                         }
                                         if (write_shards) {
-                                            auto& sb = shard_bufs[cid];
-                                            sb.push_back(static_cast<int32_t>(s));
-                                            sb.push_back(static_cast<int32_t>(e));
-                                            sb.push_back(cell);
-                                            if (sb.size() >= 3 * 65536) {
-                                                if (std::fwrite(sb.data(), sizeof(int32_t), sb.size(), shard_files[cid]) != sb.size()) write_ok = false;
-                                                sb.clear();
+                                            if (cid < n_direct) {
+                                                auto& sb = shard_bufs[cid];
+                                                sb.push_back(static_cast<int32_t>(s));
+                                                sb.push_back(static_cast<int32_t>(e));
+                                                sb.push_back(cell);
+                                                if (sb.size() >= 3 * 16384) {
+                                                    if (std::fwrite(sb.data(), sizeof(int32_t), sb.size(), shard_files[cid]) != sb.size()) write_ok = false;
+                                                    sb.clear();
+                                                }
+                                            } else if (pooled_file) {
+                                                pooled_buf.push_back(static_cast<int32_t>(s));
+                                                pooled_buf.push_back(static_cast<int32_t>(e));
+                                                pooled_buf.push_back(cell);
+                                                pooled_buf.push_back(cid);
+                                                if (pooled_buf.size() >= 4 * 16384) {
+                                                    if (std::fwrite(pooled_buf.data(), sizeof(int32_t), pooled_buf.size(), pooled_file) != pooled_buf.size()) write_ok = false;
+                                                    pooled_buf.clear();
+                                                }
                                             }
                                         }
                                         ++total_kept;
@@ -340,13 +369,24 @@ int64_t intaglio_stream_fragments_to_bins(
                 end2[cell] = -1;
             }
             if (write_shards) {
-                auto& sb = shard_bufs[cid];
-                sb.push_back(static_cast<int32_t>(s));
-                sb.push_back(static_cast<int32_t>(e));
-                sb.push_back(cell);
-                if (sb.size() >= 3 * 65536) {
-                    if (std::fwrite(sb.data(), sizeof(int32_t), sb.size(), shard_files[cid]) != sb.size()) write_ok = false;
-                    sb.clear();
+                if (cid < n_direct) {
+                    auto& sb = shard_bufs[cid];
+                    sb.push_back(static_cast<int32_t>(s));
+                    sb.push_back(static_cast<int32_t>(e));
+                    sb.push_back(cell);
+                    if (sb.size() >= 3 * 16384) {
+                        if (std::fwrite(sb.data(), sizeof(int32_t), sb.size(), shard_files[cid]) != sb.size()) write_ok = false;
+                        sb.clear();
+                    }
+                } else if (pooled_file) {
+                    pooled_buf.push_back(static_cast<int32_t>(s));
+                    pooled_buf.push_back(static_cast<int32_t>(e));
+                    pooled_buf.push_back(cell);
+                    pooled_buf.push_back(cid);
+                    if (pooled_buf.size() >= 4 * 16384) {
+                        if (std::fwrite(pooled_buf.data(), sizeof(int32_t), pooled_buf.size(), pooled_file) != pooled_buf.size()) write_ok = false;
+                        pooled_buf.clear();
+                    }
                 }
             }
             ++total_kept;
@@ -384,16 +424,26 @@ int64_t intaglio_stream_fragments_to_bins(
                                         end1[cell] = static_cast<int32_t>(e);
                                         end2[cell] = -1;
                                     } else {
-                                        int32_t s32 = static_cast<int32_t>(s);
-                                        if (s32 < end1[cell] && s32 < end2[cell]) cell_collisions[cell] += 1;
-                                        if (end1[cell] <= end2[cell]) end1[cell] = static_cast<int32_t>(e);
-                                        else end2[cell] = static_cast<int32_t>(e);
+                                        if (s < end1[cell] && s < end2[cell]) cell_collisions[cell] += 1;
+                                        if (e > end1[cell]) {
+                                            end2[cell] = end1[cell];
+                                            end1[cell] = static_cast<int32_t>(e);
+                                        } else if (e > end2[cell]) {
+                                            end2[cell] = static_cast<int32_t>(e);
+                                        }
                                     }
                                     if (write_shards) {
-                                        auto& sb = shard_bufs[cid];
-                                        sb.push_back(static_cast<int32_t>(s));
-                                        sb.push_back(static_cast<int32_t>(e));
-                                        sb.push_back(cell);
+                                        if (cid < n_direct) {
+                                            auto& sb = shard_bufs[cid];
+                                            sb.push_back(static_cast<int32_t>(s));
+                                            sb.push_back(static_cast<int32_t>(e));
+                                            sb.push_back(cell);
+                                        } else if (pooled_file) {
+                                            pooled_buf.push_back(static_cast<int32_t>(s));
+                                            pooled_buf.push_back(static_cast<int32_t>(e));
+                                            pooled_buf.push_back(cell);
+                                            pooled_buf.push_back(cid);
+                                        }
                                     }
                                     ++total_kept;
                                 }
@@ -405,12 +455,19 @@ int64_t intaglio_stream_fragments_to_bins(
         }
     }
     if (write_shards) {
-        for (int32_t c = 0; c < n_chroms; ++c) {
+        for (int32_t c = 0; c < n_direct; ++c) {
             if (!shard_bufs[c].empty()) {
                 size_t nw = std::fwrite(shard_bufs[c].data(), sizeof(int32_t), shard_bufs[c].size(), shard_files[c]);
                 if (nw != shard_bufs[c].size()) write_ok = false;
             }
             if (shard_files[c]) std::fclose(shard_files[c]);
+        }
+        if (pooled_file) {
+            if (!pooled_buf.empty()) {
+                size_t nw = std::fwrite(pooled_buf.data(), sizeof(int32_t), pooled_buf.size(), pooled_file);
+                if (nw != pooled_buf.size()) write_ok = false;
+            }
+            std::fclose(pooled_file);
         }
     }
     return write_ok ? total_kept : -4;
@@ -450,7 +507,7 @@ int64_t intaglio_shard_gc_and_bin_counts(
 
     int n_threads = 1;
 #ifdef _OPENMP
-    n_threads = std::max(1, std::min(omp_get_max_threads(), 16));
+    n_threads = std::max(1, omp_get_max_threads());
 #endif
     std::vector<std::vector<int64_t>> tl_bins(n_threads, std::vector<int64_t>(n_bins, 0));
     std::vector<std::vector<double>> tl_gc;
@@ -583,7 +640,7 @@ int64_t intaglio_count_tn5_bias_chrom(
 
     int n_threads = 1;
 #ifdef _OPENMP
-    n_threads = std::max(1, std::min(omp_get_max_threads(), 16));
+    n_threads = std::max(1, omp_get_max_threads());
 #endif
     std::vector<std::vector<double>> tl_ok(n_threads, std::vector<double>(n_kmer, 0.0));
     std::vector<std::vector<double>> tl_bk(n_threads, std::vector<double>(n_kmer, 0.0));
@@ -733,7 +790,7 @@ void intaglio_hollow_spmm(
 
     int n_threads = 1;
 #ifdef _OPENMP
-    n_threads = std::max(1, std::min(omp_get_max_threads(), 16));
+    n_threads = std::max(1, omp_get_max_threads());
 #endif
     // Thread-local leaf buffers if memory permits (< 1.5 GB total), else atomic
     size_t buf_bytes = static_cast<size_t>(n_leaves) * q * sizeof(float);
@@ -926,7 +983,7 @@ int32_t intaglio_rivera_walther_scan(
     };
     int n_threads = 1;
 #ifdef _OPENMP
-    n_threads = std::max(1, std::min(omp_get_max_threads(), 16));
+    n_threads = std::max(1, omp_get_max_threads());
 #endif
     std::vector<std::vector<Cand>> tl_cands(n_threads);
 
@@ -1165,7 +1222,7 @@ int32_t intaglio_scan_pwm_one(
     struct Hit { int32_t idx; float sc; int8_t st; };
     int n_threads = 1;
 #ifdef _OPENMP
-    n_threads = std::max(1, std::min(omp_get_max_threads(), 16));
+    n_threads = std::max(1, omp_get_max_threads());
 #endif
     std::vector<std::vector<Hit>> tl_hits(n_threads);
 
@@ -1232,6 +1289,212 @@ int32_t intaglio_scan_pwm_one(
         }
     }
     return n_out;
+}
+
+
+// ---------------------------------------------------------------------------
+// 9. Two-Phase Atomic-Free Feature-Parallel Hollow U-Statistic SpMM (mode=0)
+//    using CSR (Phase 1: cell-parallel) + CSC twin (Phase 2: feature-parallel)
+//    Supports uint8 (data_is_u8=1) OR float32 (data_is_u8=0) counts with ZERO
+//    omp atomic contention and ZERO 1.5 GB thread-local feature buffer!
+// ---------------------------------------------------------------------------
+void intaglio_hollow_spmm_csr_csc(
+    const int64_t* csr_indptr,
+    const int32_t* csr_indices,
+    const void* csr_data,
+    const int64_t* csc_indptr,
+    const int32_t* csc_indices,
+    const void* csc_data,
+    int32_t data_is_u8,
+    int32_t n_cells,
+    int32_t n_leaves,
+    int32_t q,
+    const float* Phi_leaf,     // [n_leaves, q]
+    const float* mu0_V,        // [n_cells, q]
+    const float* omega,        // [n_cells]
+    float* W_leaf_out,         // [n_leaves, q]
+    float* W_mu0_out           // [n_cells, q]
+) {
+    const uint8_t* r_u8 = static_cast<const uint8_t*>(csr_data);
+    const float* r_f32 = static_cast<const float*>(csr_data);
+    const uint8_t* c_u8 = static_cast<const uint8_t*>(csc_data);
+    const float* c_f32 = static_cast<const float*>(csc_data);
+
+    std::vector<float> cell_inv_d(n_cells, 0.0f);
+    std::vector<float> cell_comb(static_cast<size_t>(n_cells) * q, 0.0f);
+
+    // Phase 1: Cell-parallel (zero write contention, zero per-row heap allocations!)
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
+    {
+        std::vector<double> A(q, 0.0);
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int32_t i = 0; i < n_cells; ++i) {
+            float wi = omega[i];
+            int64_t r0 = csr_indptr[i], r1 = csr_indptr[i + 1];
+            float* wm_dst = W_mu0_out + static_cast<size_t>(i) * q;
+            float* cb_dst = cell_comb.data() + static_cast<size_t>(i) * q;
+            if (wi <= 0.0f || r1 <= r0) {
+                std::memset(wm_dst, 0, sizeof(float) * q);
+                std::memset(cb_dst, 0, sizeof(float) * q);
+                continue;
+            }
+            double ni = 0.0;
+            if (data_is_u8) {
+                for (int64_t p = r0; p < r1; ++p) ni += static_cast<double>(r_u8[p]);
+            } else {
+                for (int64_t p = r0; p < r1; ++p) ni += static_cast<double>(r_f32[p]);
+            }
+            if (ni < 2.0) {
+                std::memset(wm_dst, 0, sizeof(float) * q);
+                std::memset(cb_dst, 0, sizeof(float) * q);
+                continue;
+            }
+            const float* m0 = mu0_V + static_cast<size_t>(i) * q;
+            std::fill(A.begin(), A.end(), 0.0);
+            for (int64_t p = r0; p < r1; ++p) {
+                int32_t j = csr_indices[p];
+                double xij = data_is_u8 ? static_cast<double>(r_u8[p]) : static_cast<double>(r_f32[p]);
+                const float* pj = Phi_leaf + static_cast<size_t>(j) * q;
+                for (int32_t c = 0; c < q; ++c) A[c] += xij * static_cast<double>(pj[c]);
+            }
+            double inv_d = static_cast<double>(wi) / (ni * (ni - 1.0));
+            cell_inv_d[i] = static_cast<float>(inv_d);
+            for (int32_t c = 0; c < q; ++c) {
+                double ac = A[c] / ni - static_cast<double>(m0[c]);
+                wm_dst[c] = static_cast<float>(static_cast<double>(wi) * ac);
+                cb_dst[c] = static_cast<float>(inv_d * (ni * ac + static_cast<double>(m0[c])));
+            }
+        }
+    }
+
+    // Phase 2: Feature-parallel over CSC twin (ZERO atomics, ZERO per-feature heap allocations!)
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
+    {
+        std::vector<double> acc(q, 0.0);
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int32_t j = 0; j < n_leaves; ++j) {
+            int64_t p0 = csc_indptr[j], p1 = csc_indptr[j + 1];
+            float* dst = W_leaf_out + static_cast<size_t>(j) * q;
+            if (p1 <= p0) {
+                std::memset(dst, 0, sizeof(float) * q);
+                continue;
+            }
+            std::fill(acc.begin(), acc.end(), 0.0);
+            double col_w = 0.0;
+            for (int64_t p = p0; p < p1; ++p) {
+                int32_t i = csc_indices[p];
+                float id_i = cell_inv_d[i];
+                if (id_i <= 0.0f) continue;
+                double xij = data_is_u8 ? static_cast<double>(c_u8[p]) : static_cast<double>(c_f32[p]);
+                col_w += xij * static_cast<double>(id_i);
+                const float* cbi = cell_comb.data() + static_cast<size_t>(i) * q;
+                for (int32_t c = 0; c < q; ++c) acc[c] += xij * static_cast<double>(cbi[c]);
+            }
+            const float* pj = Phi_leaf + static_cast<size_t>(j) * q;
+            for (int32_t c = 0; c < q; ++c) {
+                dst[c] = static_cast<float>(acc[c] - col_w * static_cast<double>(pj[c]));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Compute Leave-One-Chromosome-Out Tn5 Cleavage Propensity Track b(x)
+//     ONCE per chromosome over merged scan spans in C++20/OpenMP (~50 ms/chr)!
+// ---------------------------------------------------------------------------
+void intaglio_score_tn5_track_chrom(
+    const uint8_t* chrom_seq,    // [chrom_len] ASCII
+    int64_t chrom_len,
+    const int64_t* span_starts,  // [n_spans] inclusive start bp
+    const int64_t* span_ends,    // [n_spans] exclusive end bp
+    int32_t n_spans,
+    const float* log_kmer,       // [4^k_core]
+    const float* log_dinuc,      // [20 * 16] (or nullptr if dinuc_weight == 0)
+    int32_t k_core,
+    float* out_track             // [chrom_len] output b(x) (initialized to 1.0f on scanned spans)
+) {
+    if (!chrom_seq || chrom_len <= 0 || n_spans <= 0) return;
+    const int32_t half_k = k_core / 2;
+    const bool use_dinuc = (log_dinuc != nullptr);
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 16)
+#endif
+    for (int32_t si = 0; si < n_spans; ++si) {
+        int64_t s0 = std::max<int64_t>(0, span_starts[si]);
+        int64_t e0 = std::min<int64_t>(chrom_len, span_ends[si]);
+        for (int64_t x = s0; x < e0; ++x) {
+            float lb = 0.0f;
+            if (x >= half_k && x + half_k <= chrom_len) {
+                uint32_t code = 0;
+                bool ok = true;
+                for (int32_t d = -half_k; d < half_k; ++d) {
+                    int b = base_to_2bit(chrom_seq[x + d]);
+                    if (b < 0) { ok = false; break; }
+                    code = (code << 2) | static_cast<uint32_t>(b);
+                }
+                if (ok) lb += log_kmer[code];
+            }
+            if (use_dinuc && x >= 10 && x + 10 < chrom_len) {
+                int prev = base_to_2bit(chrom_seq[x - 10]);
+                for (int p = 0; p < 20; ++p) {
+                    int cur = base_to_2bit(chrom_seq[x - 9 + p]);
+                    if (prev >= 0 && cur >= 0) {
+                        lb += log_dinuc[p * 16 + ((prev << 2) | cur)];
+                    }
+                    prev = cur;
+                }
+            }
+            if (lb < -6.0f) lb = -6.0f;
+            if (lb > 6.0f) lb = 6.0f;
+            out_track[x] = std::exp(lb);
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// 11. Fast streaming uint8+int32 CSR -> CSC transpose on memmapped buffers
+// ---------------------------------------------------------------------------
+void intaglio_csr_to_csc_u8(
+    const int64_t* csr_indptr,
+    const int32_t* csr_indices,
+    const uint8_t* csr_data,
+    int32_t n_rows,
+    int32_t n_cols,
+    int64_t* csc_indptr,
+    int32_t* csc_indices,
+    uint8_t* csc_data
+) {
+    std::vector<int64_t> col_cnt(n_cols, 0);
+    const int64_t nnz = csr_indptr[n_rows];
+    for (int64_t p = 0; p < nnz; ++p) {
+        int32_t c = csr_indices[p];
+        if (c >= 0 && c < n_cols) col_cnt[c] += 1;
+    }
+    csc_indptr[0] = 0;
+    for (int32_t c = 0; c < n_cols; ++c) csc_indptr[c + 1] = csc_indptr[c] + col_cnt[c];
+    std::vector<int64_t> cur(n_cols);
+    for (int32_t c = 0; c < n_cols; ++c) cur[c] = csc_indptr[c];
+    for (int32_t r = 0; r < n_rows; ++r) {
+        int64_t p0 = csr_indptr[r], p1 = csr_indptr[r + 1];
+        for (int64_t p = p0; p < p1; ++p) {
+            int32_t c = csr_indices[p];
+            if (c >= 0 && c < n_cols) {
+                int64_t dst = cur[c]++;
+                csc_indices[dst] = r;
+                csc_data[dst] = csr_data[p];
+            }
+        }
+    }
 }
 
 } // extern "C"
